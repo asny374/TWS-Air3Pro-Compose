@@ -11,16 +11,15 @@ import android.os.Build
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
  * 耳机使用记录（本地存储，最多 200 次会话 / 500 盒电量采样 / 100 次充电，保留 90 天）。
- * 修复了原 Java 版的 4 个口径缺陷：
- * 1. sessionRate() 分别计算左右耳耗电率再取有效值，不再错配分子分母；
- * 2. clearAll() 完整清理全部关联 key（含充电中标记与冷却时间）；
- * 3. 进程重启恢复时同步持久化 ancSegMode/ancSegStart，避免丢失最后一段降噪时长；
- * 4. 耳机与充电盒的离线充电推断独立结算，首帧无盒电量时不会丢失盒充电推断。
+ * 审计加固：
+ * 1. 分档耗电率使用真实「未充电放电时长」disAncMsL/disAncMsR 作分母，杜绝充电/单耳缺失拉低预测耗电率；
+ * 2. 内存缓存 sessions/charges/caseSamples 并在读取时自动过滤 90 天过期记录，避免每帧重解析 SharedPreferences；
+ * 3. 低电量提醒先校验通知权限与 NotificationManager 再消耗 2 小时冷却；
+ * 4. saveCur 节流落盘（值变更或 >=30s 才写），减少后台磁盘写入。
  */
 object UsageTracker {
     private const val MAX_SESSIONS = 200
@@ -40,7 +39,7 @@ object UsageTracker {
         prefs(c).edit().putBoolean("usageEnabled", b).apply()
         if (!b) {
             cur = null
-            saveCur(c)
+            saveCur(c, force = true)
         }
     }
 
@@ -62,6 +61,8 @@ object UsageTracker {
         var dropL: Int = 0,
         var dropR: Int = 0,
         var reason: String = "",
+        val disAncMsL: LongArray = LongArray(3), // 各降噪档真实放电时长（排除充电/缺耳）
+        val disAncMsR: LongArray = LongArray(3),
         var segStart: Long = 0L,
         var ancSegStart: Long = 0L,
         var ancSegMode: Int = -1,
@@ -104,8 +105,12 @@ object UsageTracker {
 
     private var cur: Session? = null
     private var curLoaded = false
+    private var lastSaveCurAt = 0L
+    private var cachedSessions: MutableList<Session>? = null
+    private var cachedCharges: MutableList<Charge>? = null
+    private var cachedCaseSamples: MutableList<LongArray>? = null
 
-    private fun enc(s: Session): String = buildString {
+    internal fun enc(s: Session): String = buildString {
         append(s.start).append(',').append(s.end).append(',').append(s.activeMs)
             .append(',').append(s.sL).append(',').append(s.sR).append(',').append(s.sCase)
             .append(',').append(s.eL).append(',').append(s.eR).append(',').append(s.eCase)
@@ -115,9 +120,11 @@ object UsageTracker {
         append(',').append(s.disMsL).append(',').append(s.disMsR)
             .append(',').append(s.dropL).append(',').append(s.dropR)
             .append(',').append(s.reason.replace(',', ' ').replace('\n', ' '))
+        for (i in 0..2) append(',').append(s.disAncMsL[i])
+        for (i in 0..2) append(',').append(s.disAncMsR[i])
     }
 
-    private fun dec(line: String): Session? = try {
+    internal fun dec(line: String): Session? = try {
         val p = line.split(",")
         if (p.size < 22) null else Session(
             start = p[0].toLong(),
@@ -136,7 +143,9 @@ object UsageTracker {
             disMsR = p[19].toLong(),
             dropL = p[20].toInt(),
             dropR = p[21].toInt(),
-            reason = if (p.size > 22) p[22] else ""
+            reason = if (p.size > 22) p[22] else "",
+            disAncMsL = if (p.size >= 29) longArrayOf(p[23].toLong(), p[24].toLong(), p[25].toLong()) else LongArray(3),
+            disAncMsR = if (p.size >= 29) longArrayOf(p[26].toLong(), p[27].toLong(), p[28].toLong()) else LongArray(3)
         )
     } catch (_: Exception) {
         null
@@ -144,44 +153,57 @@ object UsageTracker {
 
     @Synchronized
     fun sessions(c: Context): MutableList<Session> {
+        val cutoff = System.currentTimeMillis() - KEEP_MS
+        val existing = cachedSessions
+        if (existing != null) {
+            return existing.filter { it.end == 0L || it.end >= cutoff }.toMutableList()
+        }
         val out = mutableListOf<Session>()
         val raw = prefs(c).getString("usageSessions", "").orEmpty()
         for (line in raw.split("\n")) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
-            dec(trimmed)?.let { out.add(it) }
+            val s = dec(trimmed)
+            if (s != null && (s.end == 0L || s.end >= cutoff)) out.add(s)
         }
-        return out
+        cachedSessions = out
+        return out.toMutableList()
     }
 
     private fun saveSessions(c: Context, list: List<Session>) {
         val cutoff = System.currentTimeMillis() - KEEP_MS
         val keep = list.filter { it.end == 0L || it.end >= cutoff }.takeLast(MAX_SESSIONS)
+        cachedSessions = keep.toMutableList()
         prefs(c).edit().putString("usageSessions", keep.joinToString("\n") { enc(it) }).apply()
     }
 
     @Synchronized
     fun charges(c: Context): MutableList<Charge> {
+        val cutoff = System.currentTimeMillis() - KEEP_MS
+        val existing = cachedCharges
+        if (existing != null) {
+            return existing.filter { it.end >= cutoff }.toMutableList()
+        }
         val out = mutableListOf<Charge>()
         val raw = prefs(c).getString("usageCharges", "").orEmpty()
         for (line in raw.split("\n")) {
             val p = line.split(",")
             if (p.size < 6) continue
             try {
-                out.add(
-                    Charge(
-                        start = p[0].toLong(),
-                        end = p[1].toLong(),
-                        from = p[2].trim().toIntOrNull() ?: -1,
-                        to = p[3].trim().toIntOrNull() ?: -1,
-                        inferred = p[4] == "1",
-                        what = p[5]
-                    )
+                val ch = Charge(
+                    start = p[0].toLong(),
+                    end = p[1].toLong(),
+                    from = p[2].trim().toIntOrNull() ?: -1,
+                    to = p[3].trim().toIntOrNull() ?: -1,
+                    inferred = p[4] == "1",
+                    what = p[5]
                 )
+                if (ch.end >= cutoff) out.add(ch)
             } catch (_: Exception) {
             }
         }
-        return out
+        cachedCharges = out
+        return out.toMutableList()
     }
 
     private fun addCharge(c: Context, ch: Charge) {
@@ -189,6 +211,7 @@ object UsageTracker {
         list.add(ch)
         val cutoff = System.currentTimeMillis() - KEEP_MS
         val keep = list.filter { it.end >= cutoff }.takeLast(MAX_CHARGES)
+        cachedCharges = keep.toMutableList()
         val encoded = keep.joinToString("\n") { x ->
             "${x.start},${x.end},${x.from},${x.to},${if (x.inferred) 1 else 0},${x.what.replace(',', ' ')}"
         }
@@ -197,6 +220,11 @@ object UsageTracker {
 
     @Synchronized
     fun caseSamples(c: Context): MutableList<LongArray> {
+        val cutoff = System.currentTimeMillis() - KEEP_MS
+        val existing = cachedCaseSamples
+        if (existing != null) {
+            return existing.filter { it[0] >= cutoff }.toMutableList()
+        }
         val out = mutableListOf<LongArray>()
         val raw = prefs(c).getString("usageCaseSamples", "").orEmpty()
         for (line in raw.split("\n")) {
@@ -204,10 +232,11 @@ object UsageTracker {
             if (p.size == 2) {
                 val t = p[0].toLongOrNull()
                 val v = p[1].toLongOrNull()
-                if (t != null && v != null) out.add(longArrayOf(t, v))
+                if (t != null && v != null && t >= cutoff) out.add(longArrayOf(t, v))
             }
         }
-        return out
+        cachedCaseSamples = out
+        return out.toMutableList()
     }
 
     private fun addCaseSample(c: Context, now: Long, v: Int) {
@@ -217,10 +246,14 @@ object UsageTracker {
         list.add(longArrayOf(now, v.toLong()))
         val cutoff = now - KEEP_MS
         val keep = list.filter { it[0] >= cutoff }.takeLast(MAX_SAMPLES)
+        cachedCaseSamples = keep.toMutableList()
         prefs(c).edit().putString("usageCaseSamples", keep.joinToString("\n") { "${it[0]},${it[1]}" }).apply()
     }
 
-    private fun saveCur(c: Context) {
+    private fun saveCur(c: Context, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSaveCurAt < 30_000L) return
+        lastSaveCurAt = now
         val s = cur
         val ed = prefs(c).edit()
         if (s == null) {
@@ -236,7 +269,7 @@ object UsageTracker {
             .putLong("usageCurSegStart", s.segStart)
             .putInt("usageCurAncMode", s.ancSegMode)
             .putLong("usageCurAncStart", s.ancSegStart)
-            .putLong("usageCurSeen", System.currentTimeMillis())
+            .putLong("usageCurSeen", now)
             .apply()
     }
 
@@ -293,13 +326,13 @@ object UsageTracker {
                 last.ancSegMode = -1
                 last.lastBatAt = 0L
                 cur = last
-                saveCur(c)
+                saveCur(c, force = true)
                 return
             }
             inferCharge(c, last)
         }
         cur = Session(start = now, segStart = now, ancSegStart = now)
-        saveCur(c)
+        saveCur(c, force = true)
     }
 
     private fun inferCharge(c: Context, last: Session) {
@@ -320,7 +353,7 @@ object UsageTracker {
         closeAncSeg(now)
         s.ancSegMode = mode
         s.ancSegStart = now
-        saveCur(c)
+        saveCur(c, force = true)
     }
 
     private fun closeAncSeg(now: Long) {
@@ -346,6 +379,7 @@ object UsageTracker {
         val now = System.currentTimeMillis()
         if (caseLive && caseBat >= 0) addCaseSample(c, now, caseBat)
         val s = cur ?: return
+        val batChanged = l != s.lastL || r != s.lastR || chargeBits != s.lastChargeBits
         if (s.sL < 0 && l >= 0) s.sL = l
         if (s.sR < 0 && r >= 0) s.sR = r
         if (s.sCase < 0 && caseLive && caseBat >= 0) s.sCase = caseBat
@@ -361,6 +395,7 @@ object UsageTracker {
             val dt = now - s.lastBatAt
             if (l >= 0 && s.lastL >= 0 && (chargeBits and 1) == 0 && (s.lastChargeBits and 1) == 0) {
                 s.disMsL += dt
+                if (s.ancSegMode in 0..2) s.disAncMsL[s.ancSegMode] += dt
                 val d = s.lastL - l
                 if (d in 1..20) {
                     s.dropL += d
@@ -369,6 +404,7 @@ object UsageTracker {
             }
             if (r >= 0 && s.lastR >= 0 && (chargeBits and 2) == 0 && (s.lastChargeBits and 2) == 0) {
                 s.disMsR += dt
+                if (s.ancSegMode in 0..2) s.disAncMsR[s.ancSegMode] += dt
                 val d = s.lastR - r
                 if (d in 1..20) {
                     s.dropR += d
@@ -376,12 +412,12 @@ object UsageTracker {
                 }
             }
         }
-        trackChargeBits(c, chargeBits, l, r, caseBat, now)
+        trackChargeBits(c, chargeBits, l, r, if (caseLive) caseBat else -1, now)
         s.lastL = l
         s.lastR = r
         s.lastBatAt = now
         s.lastChargeBits = chargeBits
-        saveCur(c)
+        saveCur(c, force = batChanged)
         maybeLowRemind(c, l, r, chargeBits, noiseMode, now)
     }
 
@@ -447,7 +483,7 @@ object UsageTracker {
             val isChg = (bits and (1 shl k)) != 0
             val key = "usageChgStart$k"
             val keyFrom = "usageChgFrom$k"
-            if (isChg && !was) {
+            if (isChg && !was && bats[k] >= 0) {
                 p.edit().putLong(key, now).putInt(keyFrom, bats[k]).apply()
             } else if (!isChg && was) {
                 val st = p.getLong(key, 0L)
@@ -475,7 +511,7 @@ object UsageTracker {
             saveSessions(c, list)
         }
         cur = null
-        saveCur(c)
+        saveCur(c, force = true)
     }
 
     @Synchronized
@@ -484,16 +520,13 @@ object UsageTracker {
         return cur
     }
 
-    @Synchronized
-    fun ratePerHour(c: Context, left: Boolean, mode: Int): Double {
+    /** 纯函数计算耗电率（方便单测）：分档采用真实放电分母 disAncMsL/R，不含充电/缺耳时段。 */
+    internal fun computeRatePerHour(all: List<Session>, left: Boolean, mode: Int): Double {
         var ms = 0L
         var drop = 0
-        val all = sessions(c)
-        cur?.let { all.add(it) }
-        val now = System.currentTimeMillis()
         for (s in all) {
             if (mode in 0..2) {
-                ms += s.totalAncMs(mode, now)
+                ms += if (left) s.disAncMsL[mode] else s.disAncMsR[mode]
                 drop += if (left) s.dropAncL[mode] else s.dropAncR[mode]
             } else {
                 ms += if (left) s.disMsL else s.disMsR
@@ -507,6 +540,13 @@ object UsageTracker {
         }
         val rate = drop * 3600000.0 / ms
         return if (rate > 0.5 && rate < 60.0) rate else -1.0
+    }
+
+    @Synchronized
+    fun ratePerHour(c: Context, left: Boolean, mode: Int): Double {
+        val all = sessions(c)
+        cur?.let { all.add(it) }
+        return computeRatePerHour(all, left, mode)
     }
 
     @Synchronized
@@ -534,12 +574,12 @@ object UsageTracker {
         if (!low) return
         val last = prefs(c).getLong("usageLowRemindAt", 0L)
         if (now - last < LOW_REMIND_COOLDOWN) return
-        prefs(c).edit().putLong("usageLowRemindAt", now).apply()
         try {
-            val nm = c.getSystemService(NotificationManager::class.java) ?: return
+            // 先校验通知权限与服务可用性，再写入冷却时间戳，避免无权限时白白消耗冷却
             if (Build.VERSION.SDK_INT >= 33 &&
                 c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
             ) return
+            val nm = c.getSystemService(NotificationManager::class.java) ?: return
             nm.createNotificationChannel(
                 NotificationChannel("usage_low", "耳机低电量", NotificationManager.IMPORTANCE_DEFAULT)
             )
@@ -553,6 +593,7 @@ object UsageTracker {
                 .setAutoCancel(true)
                 .build()
             nm.notify(7301, n)
+            prefs(c).edit().putLong("usageLowRemindAt", now).apply()
         } catch (_: Exception) {
         }
     }
@@ -590,15 +631,14 @@ object UsageTracker {
             weekMs = weekMs,
             weekCount = weekCount,
             ancMs = ancMs,
-            rateL = ratePerHour(c, true, -1),
-            rateR = ratePerHour(c, false, -1),
+            rateL = computeRatePerHour(withCur, true, -1),
+            rateR = computeRatePerHour(withCur, false, -1),
             health = healthText(all),
             anomalies = anomalyCount(all),
             caseTrend = caseTrendText(c)
         )
     }
 
-    /** 分别计算左右耳有效耗电率并取较高者，避免跨耳错配分子分母。 */
     fun sessionRate(x: Session): Double {
         val rL = if (x.disMsL >= 15 * 60 * 1000L && x.dropL >= 2) x.dropL * 3600000.0 / x.disMsL else -1.0
         val rR = if (x.disMsR >= 15 * 60 * 1000L && x.dropR >= 2) x.dropR * 3600000.0 / x.disMsR else -1.0
@@ -648,6 +688,9 @@ object UsageTracker {
     @Synchronized
     fun clearAll(c: Context) {
         cur = null
+        cachedSessions = mutableListOf()
+        cachedCharges = mutableListOf()
+        cachedCaseSamples = mutableListOf()
         prefs(c).edit()
             .remove("usageSessions")
             .remove("usageCharges")

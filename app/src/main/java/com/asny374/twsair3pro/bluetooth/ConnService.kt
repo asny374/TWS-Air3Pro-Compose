@@ -52,9 +52,8 @@ class ConnService : Service() {
         if (aclReceiver != null) return
         val recv = object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
-                val g = GaiaClient.get(c)
-                g.ensureForegroundService("服务内ACL事件")
-                g.handleAclIntent(i)
+                // 不再对任意蓝牙设备无条件拉起 FGS，统一交 GaiaClient 按目标 MAC 过滤后再按需拉起
+                GaiaClient.get(c).handleAclIntent(i)
             }
         }
         val f = IntentFilter().apply {
@@ -76,7 +75,8 @@ class ConnService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val g = GaiaClient.get(this)
-        if (!g.fgService() || g.isManualDisconnect()) {
+        val idleStop = intent != null && !g.st.connected && !g.st.connecting && !g.st.reconnecting
+        if (!g.fgService() || g.isManualDisconnect() || idleStop) {
             // 若是通过 startForegroundService 拉起，须先满足前台契约再停，避免 Android 12+ 抛异常崩溃
             if (intent != null && !inForeground) {
                 startForegroundProtected(g)
@@ -107,7 +107,7 @@ class ConnService : Service() {
                 st.usable -> "耳机连接保持中"
                 st.connecting -> "耳机连接中…"
                 st.reconnecting -> "等待耳机回来"
-                else -> "耳机连接保持中"
+                else -> "等待耳机连接"
             }
             if (inForeground && text == lastNotifText) {
                 return true

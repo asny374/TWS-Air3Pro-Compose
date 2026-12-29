@@ -19,7 +19,7 @@ import com.asny374.twsair3pro.ui.MainActivity
 import java.util.Locale
 
 /**
- * 自适应桌面小部件（2x1 / 4x1 / 2x2 / 4x2，API 31+ SizeF 尺寸映射 + 莫奈动态色）。
+ * 自适应桌面小部件（2x1 / 4x1 / 2x2 / 4x2，API 31+ 4 组规范尺寸映射 + 莫奈动态色）。
  */
 class TwsWidget : AppWidgetProvider() {
 
@@ -155,13 +155,9 @@ class TwsWidget : AppWidgetProvider() {
 
             val map = linkedMapOf(
                 SizeF(110f, 64f) to layout(ctx, R.layout.widget_tws_2x1, compactStatus, lineBat, noiseMode, liveAnc),
-                SizeF(180f, 64f) to layout(ctx, R.layout.widget_tws_4x1, fullStatus, lineBat, noiseMode, liveAnc),
                 SizeF(250f, 64f) to layout(ctx, R.layout.widget_tws_4x1, fullStatus, lineBat, noiseMode, liveAnc),
                 SizeF(110f, 110f) to layout(ctx, R.layout.widget_tws_2x2, fullStatus, multiBat, noiseMode, liveAnc),
-                SizeF(180f, 110f) to layout(ctx, R.layout.widget_tws_4x2, fullStatus, lineBat, noiseMode, liveAnc),
-                SizeF(250f, 110f) to layout(ctx, R.layout.widget_tws_4x2, fullStatus, lineBat, noiseMode, liveAnc),
-                SizeF(110f, 180f) to layout(ctx, R.layout.widget_tws_2x2, fullStatus, multiBat, noiseMode, liveAnc),
-                SizeF(250f, 180f) to layout(ctx, R.layout.widget_tws_4x2, fullStatus, lineBat, noiseMode, liveAnc)
+                SizeF(250f, 110f) to layout(ctx, R.layout.widget_tws_4x2, fullStatus, lineBat, noiseMode, liveAnc)
             )
             return RemoteViews(map)
         }
@@ -175,7 +171,7 @@ class TwsWidget : AppWidgetProvider() {
         ): String {
             val caseStr = when {
                 caseLive -> "盒 $casePct"
-                batCase >= 0 -> "盒 $casePct"
+                batCase >= 0 -> "盒(上次)$casePct"
                 else -> "盒 --%"
             }
             return "左 ${pct(batL)}  右 ${pct(batR)}  $caseStr"
@@ -309,6 +305,8 @@ class TwsWidget : AppWidgetProvider() {
                         refreshNow(app)
                     }
                 }, 3000L)
+            } else {
+                refreshNow(ctx)
             }
         } else {
             ctx.startActivity(

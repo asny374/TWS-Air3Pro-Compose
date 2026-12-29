@@ -91,6 +91,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val checker: (() -> Boolean)?,
         val rollback: (() -> Unit)?,
         val gen: Int,
+        val startedAt: Long = System.currentTimeMillis(),
         val ackFailureOnly: Boolean = false,
         var responseReceived: Boolean = false,
         var timeoutJob: Job? = null
@@ -99,6 +100,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val pendingOps = mutableMapOf<String, PendingOp>()
     private var prevConnected = gaia.st.usable
     private var lastFgsBucket = 0 // 0=停 1=连接中 2=已连接 3=等待重连
+    private var lastStatsSig = ""
+    private var lastResumeLazyAt = 0L
     private var userConnectPending = false
     private var fgsFailNotified = false
 
@@ -181,13 +184,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        _uiState.update { it.copy(statsVersion = it.statsVersion + 1) }
+        // 仅当统计相关的字段变化时才递增 statsVersion，避免每帧无意义重建统计页
+        val statsSig = "${st.usable}|${st.batL}|${st.batR}|${st.batCase}|${st.batCaseLive}|${st.chargeBits}|${st.noiseMode}|${st.ancLevel}"
+        if (statsSig != lastStatsSig) {
+            lastStatsSig = statsSig
+            _uiState.update { it.copy(statsVersion = it.statsVersion + 1) }
+        }
     }
 
     private fun onGaiaResponse(resp: GaiaResponse) {
         if (pendingOps.isEmpty()) return
         for ((key, op) in pendingOps.entries.toList()) {
             if (op.gen != gaia.gen()) continue
+            // 丢弃发命令前就已到达的旧回包，防假确认
+            if (resp.receivedAt < op.startedAt) continue
 
             // 修复：cmd 305 若返回 1 字节短失败包（无子类型），同时匹配 long / triple
             val isShort305Fail = resp.isResp && resp.cmd == 305 && resp.status != 0 &&
@@ -248,7 +258,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onForegroundChanged(fg: Boolean) {
         gaia.setForeground(fg)
         if (fg) {
-            lazyLoad(_uiState.value.tab)
+            val now = System.currentTimeMillis()
+            if (now - lastResumeLazyAt >= 3000L) {
+                lastResumeLazyAt = now
+                lazyLoad(_uiState.value.tab)
+            }
             val ft = _uiState.value.findTarget
             if ((ft == 2 || ft == 4) && findStartedAt > 0L) {
                 val remain = (30_000L - (System.currentTimeMillis() - findStartedAt)).coerceAtLeast(0L)
@@ -396,32 +410,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshBattery() {
-        gaia.sendForce(519)
-        gaia.sendForce(525)
-        showFeedback("正在刷新电量…", toastToo = false)
+        val ok = gaia.sendForce(519) or gaia.sendForce(525)
+        showFeedback(if (ok) "正在刷新电量…" else "未连接，刷新未发送", toastToo = !ok)
     }
 
     fun refreshGestures() {
-        if (!gaia.usable()) return
-        gaia.sendForce(514)
-        gaia.send(561, 5)
-        gaia.send(561, 6)
-        showFeedback("正在刷新手势配置…", toastToo = false)
+        if (!gaia.usable()) {
+            showFeedback("未连接，刷新未发送", toastToo = true)
+            return
+        }
+        val ok = gaia.sendForce(514) or gaia.send(561, 5) or gaia.send(561, 6)
+        showFeedback(if (ok) "正在刷新手势配置…" else "刷新请求未发送，请稍后再试", toastToo = !ok)
     }
 
     fun refreshFeatures() {
-        if (!gaia.usable()) return
-        gaia.sendForce(515)
-        gaia.sendForce(523)
-        gaia.sendForce(593)
-        gaia.sendForce(594)
-        if (gaia.devMode()) {
-            gaia.sendForce(595)
-            gaia.sendForce(516)
-            gaia.sendForce(517)
+        if (!gaia.usable()) {
+            showFeedback("未连接，刷新未发送", toastToo = true)
+            return
         }
-        gaia.sendForce(544)
-        showFeedback("正在刷新功能状态…", toastToo = false)
+        var ok = gaia.sendForce(515) or gaia.sendForce(523) or gaia.sendForce(593) or gaia.sendForce(594)
+        if (gaia.devMode()) {
+            ok = ok or gaia.sendForce(595) or gaia.sendForce(516) or gaia.sendForce(517)
+        }
+        ok = ok or gaia.sendForce(544)
+        showFeedback(if (ok) "正在刷新功能状态…" else "刷新请求未发送，请稍后再试", toastToo = !ok)
     }
 
     fun setNoise(mode: Int, level: Int) {
@@ -434,11 +446,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val st = gaia.st
         val isPending = pendingOps.containsKey("noise")
-        if (st.noiseMode == mode && mode != 0 && !isPending) {
+        val confirmedThisConn = st.ancConfirmedAt > 0L && st.ancConfirmedAt >= st.handshakeAt
+        if (confirmedThisConn && st.noiseMode == mode && mode != 0 && !isPending) {
             showFeedback("已是「$name」", toastToo = true)
             return
         }
-        if (st.noiseMode == mode && st.ancLevel == safeLevel && !isPending) {
+        if (confirmedThisConn && st.noiseMode == mode && st.ancLevel == safeLevel && !isPending) {
             showFeedback("已是「$name」", toastToo = true)
             return
         }
@@ -499,7 +512,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (start) gaia.st.findState == code
                     else gaia.st.findState == 0 && System.currentTimeMillis() - lastFindClickAt >= 650L
                 },
-                rollback = { gaia.sendForce(544) }
+                rollback = {
+                    if (start) _uiState.update { it.copy(findTarget = -1) }
+                    gaia.sendForce(544)
+                }
             )
         ) return
 
@@ -720,6 +736,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dualSwitchTo(target: DualDevice) {
+        if (pendingOps.containsKey("dual") || pendingOps.containsKey("dualdel")) {
+            showFeedback("双连接操作进行中，等它完成再试", toastToo = true)
+            return
+        }
         removePending("dualsw")
         if (target.state == 0) {
             showFeedback("这台设备现在没连着，正在尝试切换；不在附近的话会超时恢复原样", toastToo = false)
@@ -750,6 +770,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dualDisconnect(target: DualDevice) {
+        if (pendingOps.containsKey("dual") || pendingOps.containsKey("dualdel")) {
+            showFeedback("双连接操作进行中，等它完成再试", toastToo = true)
+            return
+        }
         removePending("dualsw")
         if (!beginOp(
                 key = "dualsw",
@@ -777,6 +801,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteDualPairing(dev: DualDevice) {
+        if (pendingOps.containsKey("dual") || pendingOps.containsKey("dualsw")) {
+            showFeedback("双连接操作进行中，等它完成再试", toastToo = true)
+            return
+        }
         val st = gaia.st
         if (st.localMac.isEmpty()) {
             showFeedback("还没读到本机地址，正在重新读取，请稍后再试", toastToo = true)
@@ -817,10 +845,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshDual() {
-        gaia.sendForce(608)
-        gaia.send(588)
-        gaia.send(585)
-        showFeedback("正在刷新双连接…", toastToo = false)
+        val ok = gaia.sendForce(608) or gaia.sendForce(588) or gaia.sendForce(585)
+        showFeedback(if (ok) "正在刷新双连接…" else "未连接，刷新未发送", toastToo = !ok)
     }
 
     // ---- 设置项 ----
@@ -883,7 +909,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             fgsFailNotified = false
             if (!gaia.ensureForegroundService("用户开启保活")) {
                 gaia.markFgFailed()
-                showFeedback("保活服务没能启动，退到后台连接可能被系统断开", toastToo = true)
+                // 启动失败回滚开关，不假装已开启保活
+                gaia.setFgService(false)
+                _uiState.update { it.copy(fgService = false) }
+                showFeedback("保活服务没能启动，开关已恢复关闭（请检查电池优化或通知权限）", toastToo = true)
                 return
             }
             lastFgsBucket = when {
@@ -930,7 +959,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (st.deviceName.isNotEmpty()) t = t.replace(st.deviceName, "***DEV***")
         for (d in st.dualDevices) if (d.name.isNotEmpty()) t = t.replace(d.name, "***DEV***")
-        if (st.sn.isNotEmpty()) t = t.replace(st.sn, "***SN***")
+        if (st.sn.isNotEmpty()) {
+            t = t.replace(st.sn, "***SN***")
+            // 同步脱敏 533 原始帧里的 SN ASCII 十六进制序列
+            val snHex = GaiaClient.hex(st.sn.toByteArray(Charsets.US_ASCII))
+            if (snHex.isNotEmpty()) t = t.replace(snHex, "***SN_HEX***", ignoreCase = true)
+        }
+        // 脱敏 533 / 608 / 585 / 587 / 330 / 332 / 333 含敏感载荷的整帧十六进制
+        t = t.lines().joinToString("\n") { line ->
+            val sensitive = line.contains("cmd=533") || line.contains("cmd=33301") ||
+                line.contains("cmd=608") || line.contains("cmd=33376") ||
+                line.contains("cmd=585") || line.contains("cmd=33353") ||
+                line.contains("cmd=330") || line.contains("cmd=332") || line.contains("cmd=333")
+            if (sensitive) {
+                line.replace(Regex("(?i)FF 0[34]( [0-9A-F]{2}){6,}"), "***REDACTED_FRAME***")
+            } else line
+        }
         if (st.deviceMac.isNotEmpty()) t = t.replace(st.deviceMac, "***MAC***")
         if (st.localMac.isNotEmpty()) t = t.replace(st.localMac, "***MAC***")
         for (d in st.dualDevices) if (d.mac.isNotEmpty()) t = t.replace(d.mac, "***MAC***")

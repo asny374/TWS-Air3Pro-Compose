@@ -26,7 +26,8 @@ data class GaiaResponse(
     val cmd: Int,
     val isResp: Boolean,
     val status: Int,
-    val gen: Int
+    val gen: Int,
+    val receivedAt: Long = System.currentTimeMillis()
 )
 
 /**

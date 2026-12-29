@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build & Verify Android APK
 
 on:
   push:
@@ -25,13 +25,20 @@ jobs:
         with:
           gradle-version: 8.10.2
 
+      - name: Run Unit Tests & Lint
+        run: ./gradlew testDebugUnitTest lintDebug --stacktrace
+
       - name: Build Debug & Release APKs
         run: ./gradlew assembleDebug assembleRelease --stacktrace
 
-      - name: Upload APKs
+      - name: Upload Debug APK (Installable)
         uses: actions/upload-artifact@v4
         with:
-          name: tws-air3pro-compose-apks
-          path: |
-            app/build/outputs/apk/debug/*.apk
-            app/build/outputs/apk/release/*.apk
+          name: tws-air3pro-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+
+      - name: Upload Release APK (Unsigned unless keystore secret provided)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tws-air3pro-release-unsigned-apk
+          path: app/build/outputs/apk/release/*.apk

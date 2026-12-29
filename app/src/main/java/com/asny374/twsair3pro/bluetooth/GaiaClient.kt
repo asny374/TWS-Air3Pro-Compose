@@ -61,6 +61,76 @@ class GaiaClient private constructor(context: Context) {
         private val HEXC = "0123456789ABCDEF".toCharArray()
         private val FW_PATTERN = Pattern.compile("\"V\"\\s*:\\s*\"([0-9]+(?:\\.[0-9]+)+)")
 
+        /** 计算 GAIA 帧校验和（前 length 字节逐字节异或）。 */
+        internal fun xorChecksum(data: ByteArray, offset: Int, length: Int): Int {
+            var acc = 0
+            for (k in 0 until length) acc = acc xor (data[offset + k].toInt() and 0xFF)
+            return acc and 0xFF
+        }
+
+        internal data class ParsedFrame(
+            val ver: Int,
+            val vendor: Int,
+            val cmd: Int,
+            val payload: ByteArray,
+            val raw: ByteArray
+        )
+
+        /**
+         * 纯函数帧提取器（供单测直接调用）：
+         * - 校验版本(3/4)、flags(仅 bit0 校验和 / bit1 长度扩展)、vendor(10/27) 提前跳过假 0xFF 帧头；
+         * - 若 flags bit0 置位，校验末字节异或校验和，不匹配则跳过 1 字节重同步。
+         * 返回 Pair(解析出的帧列表, 剩余未消费的起始索引)。
+         */
+        internal fun extractFrames(d: ByteArray): Pair<List<ParsedFrame>, Int> {
+            val out = mutableListOf<ParsedFrame>()
+            var i = 0
+            while (i < d.size) {
+                while (i < d.size && (d[i].toInt() and 0xFF) != 0xFF) i++
+                if (d.size - i < 8) break
+                val ver = d[i + 1].toInt() and 0xFF
+                val flags = d[i + 2].toInt() and 0xFF
+                if ((ver != 3 && ver != 4) || (flags and 3.inv()) != 0) {
+                    i++
+                    continue
+                }
+                val len: Int
+                val hdr: Int
+                if ((flags and 2) != 0) {
+                    if (d.size - i < 9) break
+                    len = ((d[i + 3].toInt() and 0xFF) shl 8) or (d[i + 4].toInt() and 0xFF)
+                    hdr = 9
+                } else {
+                    len = d[i + 3].toInt() and 0xFF
+                    hdr = 8
+                }
+                val off = i + (hdr - 4)
+                val vendor = ((d[off].toInt() and 0xFF) shl 8) or (d[off + 1].toInt() and 0xFF)
+                // 提前过滤非法 vendor 与异常长度，防止假帧头堵死后续有效帧
+                if (len > 4096 || (vendor != 10 && vendor != 27)) {
+                    i++
+                    continue
+                }
+                val hasChecksum = (flags and 1) != 0
+                val total = hdr + len + if (hasChecksum) 1 else 0
+                if (d.size - i < total) break
+                if (hasChecksum) {
+                    val expected = xorChecksum(d, i, total - 1)
+                    val actual = d[i + total - 1].toInt() and 0xFF
+                    if (expected != actual) {
+                        i++
+                        continue
+                    }
+                }
+                val cmd = ((d[off + 2].toInt() and 0xFF) shl 8) or (d[off + 3].toInt() and 0xFF)
+                val payload = d.copyOfRange(i + hdr, i + hdr + len)
+                val frame = d.copyOfRange(i, i + total)
+                out.add(ParsedFrame(ver, vendor, cmd, payload, frame))
+                i += total
+            }
+            return out to i
+        }
+
         @Volatile
         private var instance: GaiaClient? = null
 
@@ -199,10 +269,13 @@ class GaiaClient private constructor(context: Context) {
     @Volatile private var lastAclConnectAt = 0L
     @Volatile private var targetMac = ""
     @Volatile private var aclConnected = false
-    @Volatile private var lastConfirmedNoiseMode = -1 // 独立记录已确认档位，避免乐观更新导致 Habit 漏记
+    @Volatile private var lastConfirmedNoiseMode = -1
+    @Volatile private var lastConfirmedAncLevel = -1
+    @Volatile private var lastSavedCacheSig = ""
 
     private var batPollJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var batchJob: Job? = null
 
     init {
         try {
@@ -281,7 +354,7 @@ class GaiaClient private constructor(context: Context) {
         if (st.fgFailed) _state.update { it.copy(fgFailed = false) }
     }
 
-    /** 乐观更新降噪（不修改 lastConfirmedNoiseMode，确保回包仍能触发 Habit 记录）。 */
+    /** 乐观更新降噪（不修改 lastConfirmedNoiseMode/Level，避免未确认值被 519 落盘污染缓存）。 */
     fun setOptimisticNoise(mode: Int, level: Int) {
         _state.update { it.copy(noiseMode = mode, ancLevel = level) }
         notifyWidget()
@@ -404,7 +477,15 @@ class GaiaClient private constructor(context: Context) {
         val dev: BluetoothDevice
         synchronized(this) {
             if (st.connected || st.connecting || st.reconnecting || isManualDisconnect()) return
-            dev = lastDevice ?: return
+            dev = lastDevice ?: run {
+                val mac = lastMac()
+                if (mac.isEmpty()) return
+                try {
+                    ctx.getSystemService(BluetoothManager::class.java)?.adapter?.getRemoteDevice(mac)
+                } catch (_: Exception) {
+                    null
+                }
+            } ?: return
             if (st.reconnectAttempt >= 5) {
                 if (System.currentTimeMillis() - budgetExhaustedAt < 120_000L) {
                     log("回前台：重连预算耗尽冷却中，不自动连（点连接可立即连）")
@@ -447,6 +528,8 @@ class GaiaClient private constructor(context: Context) {
                             reconnecting = false,
                             handshakeOk = false,
                             linkAlive = false,
+                            batCaseLive = false,
+                            chargeBits = 0,
                             statusText = "蓝牙已关闭"
                         )
                     }
@@ -497,6 +580,8 @@ class GaiaClient private constructor(context: Context) {
                             reconnecting = false,
                             handshakeOk = false,
                             linkAlive = false,
+                            batCaseLive = false,
+                            chargeBits = 0,
                             statusText = "配对已删除"
                         )
                     }
@@ -540,6 +625,12 @@ class GaiaClient private constructor(context: Context) {
                     deferAclConnect(d, 300_000L)
                     return
                 }
+                // ACL 抖动同样计入预算与 1h 频控，杜绝松动盒盖无限 RFCOMM 耗电
+                val nextAttempt = (st.reconnectAttempt + 1).coerceAtMost(5)
+                _state.update { it.copy(reconnectAttempt = nextAttempt) }
+                if (nextAttempt >= 5 && budgetExhaustedAt == 0L) budgetExhaustedAt = now
+                persistBudgetLocked()
+                reconnectHistory.addLast(now)
             }
             lastAclConnectAt = now
             ensureForegroundService("后台ACL连接")
@@ -588,11 +679,16 @@ class GaiaClient private constructor(context: Context) {
                     log("延迟补连：1小时重连次数达上限，放弃本次")
                     return@launch
                 }
+                val now = System.currentTimeMillis()
                 if (st.reconnectAttempt >= 5) {
-                    if (System.currentTimeMillis() - budgetExhaustedAt < 300_000L) return@launch
+                    if (now - budgetExhaustedAt < 300_000L) return@launch
                     _state.update { it.copy(reconnectAttempt = 4) }
-                    persistBudgetLocked()
                 }
+                val nextAttempt = (st.reconnectAttempt + 1).coerceAtMost(5)
+                _state.update { it.copy(reconnectAttempt = nextAttempt) }
+                if (nextAttempt >= 5) budgetExhaustedAt = now
+                persistBudgetLocked()
+                reconnectHistory.addLast(now)
             }
             lastAclConnectAt = System.currentTimeMillis()
             ensureForegroundService("ACL延迟补连")
@@ -601,13 +697,20 @@ class GaiaClient private constructor(context: Context) {
     }
 
     private fun saveCache(s: GaiaState) {
+        val saveMode = if (lastConfirmedNoiseMode >= 0) lastConfirmedNoiseMode else prefs.getInt("cacheNoiseMode", -1)
+        val saveLevel = if (lastConfirmedAncLevel >= 0) lastConfirmedAncLevel else prefs.getInt("cacheAncLevel", -1)
+        val saveCase = if (s.batCaseLive) s.batCase else prefs.getInt("cacheBatCase", -1)
+        val saveCaseAt = if (s.batCaseLive) s.batCaseAt else prefs.getLong("cacheBatCaseAt", 0L)
+        val sig = "${s.batL}|${s.batR}|$saveCase|$saveMode|$saveLevel|${s.fw521}|${s.fwVerStr}|${s.deviceName}"
+        if (sig == lastSavedCacheSig) return // 数据未变化时不重复落盘
+        lastSavedCacheSig = sig
         prefs.edit()
             .putInt("cacheBatL", s.batL)
             .putInt("cacheBatR", s.batR)
-            .putInt("cacheBatCase", if (s.batCaseLive) s.batCase else prefs.getInt("cacheBatCase", -1))
-            .putLong("cacheBatCaseAt", if (s.batCaseLive) s.batCaseAt else prefs.getLong("cacheBatCaseAt", 0L))
-            .putInt("cacheNoiseMode", s.noiseMode)
-            .putInt("cacheAncLevel", s.ancLevel)
+            .putInt("cacheBatCase", saveCase)
+            .putLong("cacheBatCaseAt", saveCaseAt)
+            .putInt("cacheNoiseMode", saveMode)
+            .putInt("cacheAncLevel", saveLevel)
             .putString("cacheFw521", s.fw521)
             .putString("cacheFwVer", s.fwVerStr)
             .putString("cacheDevName", s.deviceName)
@@ -630,11 +733,16 @@ class GaiaClient private constructor(context: Context) {
         }
     }
 
+    /** 自适应心跳探活：前台/亮屏 45s 探活、90s 判死；后台/息屏退避至 180s 探活、240s 判死，避免整夜频繁唤醒耗电。 */
     private fun startHeartbeat(gen: Int) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             while (isActive && gen == reconnectGen.get() && usable() && !isManualDisconnect()) {
-                delay(5000L)
+                val background = !appForeground || !screenOn()
+                val sleepMs = if (background) 30_000L else 10_000L
+                val probeAfterMs = if (background) 180_000L else 45_000L
+                val deadAfterMs = if (background) 240_000L else 90_000L
+                delay(sleepMs)
                 if (gen != reconnectGen.get() || !usable()) return@launch
                 val now = System.currentTimeMillis()
                 val idle = now - st.lastRxAt
@@ -643,17 +751,17 @@ class GaiaClient private constructor(context: Context) {
                     onLinkDead("发送阻塞超时", gen)
                     return@launch
                 }
-                if (idle > 60_000L) {
+                if (idle > deadAfterMs) {
                     _state.update { it.copy(linkAlive = false) }
                     log("心跳超时：${idle / 1000}s 无收包且探活无响应，判定假连接")
                     onLinkDead("心跳超时，耳机无响应", gen)
                     return@launch
                 }
-                if (idle > 30_000L && now - st.lastProbeAt > 20_000L) {
+                if (idle > probeAfterMs && now - st.lastProbeAt > 30_000L) {
                     _state.update { it.copy(lastProbeAt = now, linkAlive = false) }
                     log("心跳探活：${idle / 1000}s 无收包，发519探活")
                     send(27, 519, ByteArray(0))
-                } else if (idle <= 30_000L && !st.linkAlive) {
+                } else if (idle <= probeAfterMs && !st.linkAlive) {
                     _state.update { it.copy(linkAlive = true) }
                 }
             }
@@ -671,7 +779,8 @@ class GaiaClient private constructor(context: Context) {
         val switchedDevice: Boolean
         synchronized(this) {
             if (byUser) setManualDisconnect(false) else if (isManualDisconnect()) return
-            if ((st.connected || st.connecting) && dev.address.equals(st.deviceMac, true)) return
+            // 仅当同设备链路确实存活或正在连接时去重；假死连接允许用户点连接重建
+            if (((st.connected && st.linkAlive) || st.connecting) && dev.address.equals(st.deviceMac, true)) return
             switchedDevice = !dev.address.equals(prefs.getString("cacheMac", ""), true)
             if (byUser) resetBudgetLocked("主人点连接", true)
             gen = reconnectGen.incrementAndGet()
@@ -679,6 +788,7 @@ class GaiaClient private constructor(context: Context) {
             lastDevice = dev
             targetMac = dev.address
             lastConfirmedNoiseMode = -1
+            lastConfirmedAncLevel = -1
             val devName = try {
                 dev.name.orEmpty()
             } catch (_: SecurityException) {
@@ -715,14 +825,13 @@ class GaiaClient private constructor(context: Context) {
                     }
                     connectingSocket = s
                 }
+                // 12s 看门狗只负责 RFCOMM connect() 阶段（连接成功后 connectingSocket 已置 null）
                 val fs0 = s
                 scope.launch {
                     delay(12_000L)
                     var kill = false
                     synchronized(this@GaiaClient) {
-                        if (gen == reconnectGen.get() && st.connecting &&
-                            connectingSocket === fs0 && !st.handshakeOk
-                        ) {
+                        if (gen == reconnectGen.get() && connectingSocket === fs0) {
                             connectTimeoutGen = gen
                             kill = true
                         }
@@ -781,25 +890,8 @@ class GaiaClient private constructor(context: Context) {
                         onLinkDead("握手超时", gen)
                     }
                 }
-                val batchMs = RefreshCfg.batchMs(ctx)
-                val batch = if (devMode()) {
-                    intArrayOf(514, 515, 516, 517, 519, 521, 630, 525, 560, 593)
-                } else {
-                    intArrayOf(514, 515, 516, 517, 519, 521, 525, 560, 593)
-                }
+                // 先发握手 768，握手成功后由 firstHandshake 门控再发批查询
                 send(10, 768, ByteArray(0))
-                for (c in batch) {
-                    if (batchMs > 0) {
-                        try {
-                            Thread.sleep(batchMs.toLong())
-                        } catch (_: Exception) {
-                        }
-                        if (gen != reconnectGen.get() || isManualDisconnect() ||
-                            (!st.connected && !st.connecting)
-                        ) break
-                    }
-                    send(27, c, ByteArray(0))
-                }
             } catch (e: Exception) {
                 closeQuiet(s)
                 var timeout: Boolean
@@ -849,6 +941,7 @@ class GaiaClient private constructor(context: Context) {
         running = false
         batPollJob?.cancel()
         heartbeatJob?.cancel()
+        batchJob?.cancel()
         closeQuiet(socket)
         socket = null
         closeQuiet(connectingSocket)
@@ -873,6 +966,8 @@ class GaiaClient private constructor(context: Context) {
                     reconnecting = false,
                     handshakeOk = false,
                     linkAlive = false,
+                    batCaseLive = false,
+                    chargeBits = 0,
                     statusText = "已断开"
                 )
             }
@@ -898,6 +993,8 @@ class GaiaClient private constructor(context: Context) {
                     reconnecting = false,
                     handshakeOk = false,
                     linkAlive = false,
+                    batCaseLive = false,
+                    chargeBits = 0,
                     statusText = "未连接"
                 )
             }
@@ -917,11 +1014,13 @@ class GaiaClient private constructor(context: Context) {
             if (st.connected || st.connecting) return
             if (isManualDisconnect() || lastDevice == null) {
                 _state.update { it.copy(reconnecting = false, statusText = failText) }
+                stopForegroundService()
                 notifyWidget()
                 return
             }
             if (!aclConnected && st.disconnectReason.contains("ACL")) {
                 _state.update { it.copy(reconnecting = false, statusText = "等待耳机回来") }
+                stopForegroundService()
                 notifyWidget()
                 return
             }
@@ -930,23 +1029,26 @@ class GaiaClient private constructor(context: Context) {
                 if (budgetExhaustedAt == 0L) budgetExhaustedAt = now
                 persistBudgetLocked()
                 _state.update { it.copy(reconnecting = false, statusText = "重连次数用完，等待耳机回来") }
+                stopForegroundService()
                 notifyWidget()
-                log("重连预算耗尽，等 ACL 事件（冷却5分钟后放行一次）")
+                log("重连预算耗尽，停前台服务并等 ACL 事件（冷却5分钟后放行一次）")
                 return
             }
             if (!reconnectRateOkLocked()) {
                 budgetExhaustedAt = now
                 persistBudgetLocked()
                 _state.update { it.copy(reconnecting = false, statusText = "重连太频繁，等待耳机回来") }
+                stopForegroundService()
                 notifyWidget()
-                log("1小时重连次数达上限，停自动重连等 ACL/主人操作")
+                log("1小时重连次数达上限，停前台服务与自动重连")
                 return
             }
             val background = !appForeground || !screenOn()
             if (background && !aclConnected) {
                 _state.update { it.copy(reconnecting = false, statusText = "等待耳机回来") }
+                stopForegroundService()
                 notifyWidget()
-                log("后台/息屏且 ACL 不在，等 ACL 事件")
+                log("后台/息屏且 ACL 不在，停前台服务并等 ACL 事件")
                 return
             }
             attempt = st.reconnectAttempt + 1
@@ -1130,6 +1232,8 @@ class GaiaClient private constructor(context: Context) {
                     handshakeOk = false,
                     connecting = false,
                     linkAlive = false,
+                    batCaseLive = false,
+                    chargeBits = 0,
                     disconnectReason = reason
                 )
             }
@@ -1171,48 +1275,17 @@ class GaiaClient private constructor(context: Context) {
             return
         }
         val d = buf.toByteArray()
-        var i = 0
-        while (true) {
-            while (i < d.size && (d[i].toInt() and 0xFF) != 0xFF) i++
-            if (d.size - i < 8) break
-            val ver = d[i + 1].toInt() and 0xFF
-            val flags = d[i + 2].toInt() and 0xFF
-            if ((ver != 3 && ver != 4) || (flags and 3.inv()) != 0) {
-                i++
-                continue
-            }
-            val len: Int
-            val hdr: Int
-            if ((flags and 2) != 0) {
-                if (d.size - i < 9) break
-                len = ((d[i + 3].toInt() and 0xFF) shl 8) or (d[i + 4].toInt() and 0xFF)
-                hdr = 9
-            } else {
-                len = d[i + 3].toInt() and 0xFF
-                hdr = 8
-            }
-            if (len > 4096) {
-                i++
-                continue
-            }
-            val total = hdr + len + if ((flags and 1) != 0) 1 else 0
-            if (d.size - i < total) break
-            val off = i + (hdr - 4)
-            val vendor = ((d[off].toInt() and 0xFF) shl 8) or (d[off + 1].toInt() and 0xFF)
-            val cmd = ((d[off + 2].toInt() and 0xFF) shl 8) or (d[off + 3].toInt() and 0xFF)
-            val payload = d.copyOfRange(i + hdr, i + hdr + len)
-            val frame = d.copyOfRange(i, i + total)
-            i += total
+        val (frames, consumed) = extractFrames(d)
+        for (f in frames) {
             if (gen != reconnectGen.get()) return
-            if (vendor != 10 && vendor != 27) continue
             try {
-                handle(gen, ver, vendor, cmd, payload, frame)
+                handle(gen, f.ver, f.vendor, f.cmd, f.payload, f.raw)
             } catch (e: Exception) {
-                log("帧处理异常已隔离 cmd=$cmd $e")
+                log("帧处理异常已隔离 cmd=${f.cmd} $e")
             }
         }
         buf.reset()
-        if (i < d.size) buf.write(d, i, d.size - i)
+        if (consumed < d.size) buf.write(d, consumed, d.size - consumed)
     }
 
     private fun u(p: ByteArray, idx: Int): Int = if (idx < p.size) p[idx].toInt() and 0xFF else -1
@@ -1293,6 +1366,21 @@ class GaiaClient private constructor(context: Context) {
                         UsageTracker.onConnect(ctx)
                         startBatPoll(gen)
                         startHeartbeat(gen)
+                        // 握手通过后再发首屏查询批，彻底消除握手前状态污染
+                        batchJob?.cancel()
+                        batchJob = scope.launch {
+                            val batchMs = RefreshCfg.batchMs(ctx)
+                            val batch = if (devMode()) {
+                                intArrayOf(514, 515, 516, 517, 519, 521, 630, 525, 560, 593)
+                            } else {
+                                intArrayOf(514, 515, 516, 517, 519, 521, 525, 560, 593)
+                            }
+                            for (c in batch) {
+                                if (gen != reconnectGen.get() || !usable() || isManualDisconnect()) break
+                                send(27, c, ByteArray(0))
+                                if (batchMs > 0) delay(batchMs.toLong())
+                            }
+                        }
                         scope.launch {
                             delay(300_000L)
                             synchronized(this@GaiaClient) {
@@ -1305,16 +1393,18 @@ class GaiaClient private constructor(context: Context) {
                     shouldNotifyWidget = true
                 }
             } else if (vendor == 27) {
-                if (failed) {
+                if (!st.handshakeOk && cmd != 548) {
+                    log("握手未完成，忽略 vendor=27 cmd=$cmd")
+                } else if (failed) {
                     pendingQuery.keys.removeAll { it.startsWith("$gen:$cmd:") }
                     log("  状态字=${p[0].toInt() and 0xFF}（失败，不解析覆盖状态）")
                     val mappedCmd = if (cmd == 305 && (u(p, 1) == 5 || u(p, 1) == 6)) 3050 + u(p, 1) else cmd
-                    respEvent = GaiaResponse(mappedCmd, resp, p[0].toInt() and 0xFF, gen)
+                    respEvent = GaiaResponse(mappedCmd, resp, p[0].toInt() and 0xFF, gen, now)
                     shouldNotifyWidget = true
                 } else {
                     applyVendor27FrameLocked(cmd, p, now)
                     val mappedCmd = if (cmd == 305 && (u(p, 1) == 5 || u(p, 1) == 6)) 3050 + u(p, 1) else cmd
-                    respEvent = GaiaResponse(mappedCmd, resp, if (p.isNotEmpty()) p[0].toInt() and 0xFF else -1, gen)
+                    respEvent = GaiaResponse(mappedCmd, resp, if (p.isNotEmpty()) p[0].toInt() and 0xFF else -1, gen, now)
                     shouldNotifyWidget = true
                 }
             }
@@ -1389,9 +1479,12 @@ class GaiaClient private constructor(context: Context) {
                     ancConfirmedAt = now
                 )
                 _state.value = next
-                if (newMode >= 0 && newMode != prevConfirmed) {
-                    lastConfirmedNoiseMode = newMode
-                    UsageTracker.onAnc(ctx, newMode)
+                if (newMode >= 0) {
+                    lastConfirmedAncLevel = newLevel
+                    if (newMode != prevConfirmed) {
+                        lastConfirmedNoiseMode = newMode
+                        UsageTracker.onAnc(ctx, newMode)
+                    }
                 }
                 saveCache(next)
             }

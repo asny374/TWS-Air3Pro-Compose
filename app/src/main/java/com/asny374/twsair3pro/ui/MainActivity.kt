@@ -94,6 +94,12 @@ class MainActivity : ComponentActivity() {
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
+        // 仅在用户实际完成系统授权弹窗交互后再标记 asked_，杜绝首次未弹窗就误判永久拒绝
+        if (result.isNotEmpty()) {
+            val ed = getSharedPreferences("tws", MODE_PRIVATE).edit()
+            for (perm in result.keys) ed.putBoolean("asked_$perm", true)
+            ed.apply()
+        }
         permVersion.intValue++
         val btDenied = result[Manifest.permission.BLUETOOTH_CONNECT] == false
         val notifDenied = Build.VERSION.SDK_INT >= 33 &&
@@ -131,7 +137,8 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
         }
 
-        requestPermsIfNeeded()
+        // 冷启动仅申请核心蓝牙权限，不捆绑通知权限
+        requestBtPermIfNeeded()
         vm.autoConnectLast(hasBtPerm())
 
         setContent {
@@ -162,7 +169,8 @@ class MainActivity : ComponentActivity() {
                     btPermanentlyDenied = btPermDenied,
                     hasNotifPerm = notifOk,
                     notifPermanentlyDenied = notifPermDenied,
-                    onRequestPerms = { requestPermsIfNeeded() },
+                    onRequestBtPerm = { requestBtPermIfNeeded() },
+                    onRequestNotifPerm = { requestNotifPermIfNeeded() },
                     onOpenAppSettings = { openAppSettings() },
                     onEnableBluetooth = { promptEnableBluetooth() },
                     onOpenBtSettings = { openBluetoothSettings() }
@@ -211,21 +219,18 @@ class MainActivity : ComponentActivity() {
             getSharedPreferences("tws", MODE_PRIVATE).getBoolean("asked_$perm", false) &&
             !shouldShowRequestPermissionRationale(perm)
 
-    private fun requestPermsIfNeeded() {
-        val need = mutableListOf<String>()
+    private fun requestBtPermIfNeeded() {
         if (!hasBtPerm() && !permPermanentlyDenied(Manifest.permission.BLUETOOTH_CONNECT)) {
-            need.add(Manifest.permission.BLUETOOTH_CONNECT)
+            permLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
         }
+    }
+
+    private fun requestNotifPermIfNeeded() {
         if (Build.VERSION.SDK_INT >= 33 && !hasNotifPerm() &&
             !permPermanentlyDenied(Manifest.permission.POST_NOTIFICATIONS)
         ) {
-            need.add(Manifest.permission.POST_NOTIFICATIONS)
+            permLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
         }
-        if (need.isEmpty()) return
-        val ed = getSharedPreferences("tws", MODE_PRIVATE).edit()
-        for (p in need) ed.putBoolean("asked_$p", true)
-        ed.apply()
-        permLauncher.launch(need.toTypedArray())
     }
 
     private fun openAppSettings() {
@@ -272,7 +277,8 @@ private fun TwsMainScaffold(
     btPermanentlyDenied: Boolean,
     hasNotifPerm: Boolean,
     notifPermanentlyDenied: Boolean,
-    onRequestPerms: () -> Unit,
+    onRequestBtPerm: () -> Unit,
+    onRequestNotifPerm: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onEnableBluetooth: () -> Unit,
     onOpenBtSettings: () -> Unit
@@ -435,7 +441,7 @@ private fun TwsMainScaffold(
                         btEnabled = btEnabled,
                         resumeTick = resumeTick,
                         btPermanentlyDenied = btPermanentlyDenied,
-                        onRequestPerms = onRequestPerms,
+                        onRequestPerms = onRequestBtPerm,
                         onOpenAppSettings = onOpenAppSettings,
                         onEnableBluetooth = onEnableBluetooth,
                         onOpenBtSettings = onOpenBtSettings
@@ -453,7 +459,7 @@ private fun TwsMainScaffold(
                         ui = ui,
                         hasNotifPerm = hasNotifPerm,
                         notifPermanentlyDenied = notifPermanentlyDenied,
-                        onRequestPerms = onRequestPerms,
+                        onRequestPerms = onRequestNotifPerm,
                         onOpenAppSettings = onOpenAppSettings
                     )
                     else -> LogScreen(vm = vm, ui = ui)

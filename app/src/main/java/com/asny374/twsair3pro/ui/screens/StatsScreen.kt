@@ -103,6 +103,7 @@ fun StatsScreen(
                 value = if (usageEnabled) 1 else 0,
                 onToggle = { v ->
                     UsageTracker.setEnabled(ctx, v == 1)
+                    if (v == 1 && st.usable) UsageTracker.onConnect(ctx) // 连接中开启立即开始记本次会话
                     vm.bumpStats()
                     vm.showFeedback("使用记录${if (v == 1) "已开启" else "已关闭"}", toastToo = true)
                 }
@@ -255,16 +256,16 @@ fun StatsScreen(
                     onClick = {
                         val csv = UsageTracker.exportCsv(ctx)
                         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("使用记录CSV", csv))
+                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("使用记录CSV", csv))
                         val share = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, csv)
+                            putExtra(Intent.EXTRA_TEXT, csv.take(60_000))
                         }
                         try {
                             ctx.startActivity(Intent.createChooser(share, "分享使用记录 CSV"))
-                            vm.showFeedback("CSV 已复制，可分享", toastToo = true)
+                            vm.showFeedback(if (cm != null) "CSV 已复制，可分享" else "已打开分享", toastToo = true)
                         } catch (_: Exception) {
-                            vm.showFeedback("CSV 已复制到剪贴板", toastToo = true)
+                            vm.showFeedback(if (cm != null) "CSV 已复制到剪贴板" else "导出失败：无可用剪贴板或分享应用", toastToo = true)
                         }
                     },
                     modifier = Modifier.weight(1f)

@@ -39,7 +39,10 @@ object RefreshCfg {
     fun widgetSec(ctx: Context): Int = get(ctx, K_WIDGET, 300, 30, 1800)
     fun throttleMs(ctx: Context): Int = get(ctx, K_THROTTLE, 800, 0, 5000)
     fun batchMs(ctx: Context): Int = get(ctx, K_BATCH, 0, 0, 500)
-    fun batPollSec(ctx: Context): Int = get(ctx, K_BATPOLL, 0, 0, 600)
+    fun batPollSec(ctx: Context): Int {
+        val v = get(ctx, K_BATPOLL, 0, 0, 600)
+        return if (v == 0) 0 else v.coerceAtLeast(15)
+    }
 
     /** 存储的原始值（开发者模式 UI 显示用，不受开关影响） */
     fun raw(ctx: Context, key: String, def: Int): Int = prefs(ctx).getInt(key, def)
