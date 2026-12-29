@@ -6,11 +6,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.bluetooth.BluetoothDevice
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -19,8 +16,9 @@ import com.asny374.twsair3pro.ui.MainActivity
 
 /**
  * 前台服务保连接（connectedDevice 类型）。
- * 修复了 Android 12+ 竞态下未调用 startForeground 就 stopSelf 导致
- * ForegroundServiceDidNotStartInTimeException 崩溃的问题，并对通知刷新去重。
+ * - 合并重复 ACL 接收器：服务内不再单独注册 ACL BroadcastReceiver（统一由 GaiaClient / AclWakeReceiver 按目标 MAC 过滤）；
+ * - 断连且无重连计划时立即退出前台服务，不整夜常驻；
+ * - 进程被系统重启（intent == null）时触发 restoreAfterProcessRestart 恢复上次耳机连接。
  */
 class ConnService : Service() {
 
@@ -36,47 +34,20 @@ class ConnService : Service() {
             Build.VERSION.SDK_INT >= 33 && !hasNotificationPermission(c)
     }
 
-    private var aclReceiver: BroadcastReceiver? = null
     private var inForeground = false
     private var lastNotifText = ""
     private var warnedNoNotifPerm = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onCreate() {
-        super.onCreate()
-        registerAclReceiver()
-    }
-
-    private fun registerAclReceiver() {
-        if (aclReceiver != null) return
-        val recv = object : BroadcastReceiver() {
-            override fun onReceive(c: Context, i: Intent) {
-                // 不再对任意蓝牙设备无条件拉起 FGS，统一交 GaiaClient 按目标 MAC 过滤后再按需拉起
-                GaiaClient.get(c).handleAclIntent(i)
-            }
-        }
-        val f = IntentFilter().apply {
-            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
-            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
-            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= 33) {
-                registerReceiver(recv, f, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                registerReceiver(recv, f)
-            }
-            aclReceiver = recv
-        } catch (e: Exception) {
-            GaiaClient.peek()?.log("ConnService ACL 接收器注册失败: $e")
-        }
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val g = GaiaClient.get(this)
-        val idleStop = intent != null && !g.st.connected && !g.st.connecting && !g.st.reconnecting
-        if (!g.fgService() || g.isManualDisconnect() || idleStop) {
+        if (intent == null) {
+            g.log("ConnService 被系统重启（进程恢复），尝试重建连接")
+            g.restoreAfterProcessRestart("START_STICKY")
+        }
+        val hasActivePlan = g.st.connected || g.st.connecting || g.st.reconnecting
+        if (!g.fgService() || g.isManualDisconnect() || !hasActivePlan) {
             // 若是通过 startForegroundService 拉起，须先满足前台契约再停，避免 Android 12+ 抛异常崩溃
             if (intent != null && !inForeground) {
                 startForegroundProtected(g)
@@ -91,11 +62,6 @@ class ConnService : Service() {
         if (!startForegroundProtected(g)) {
             stopSelf()
             return START_NOT_STICKY
-        }
-        registerAclReceiver()
-        if (intent == null) {
-            g.log("ConnService 被系统重启（进程恢复），尝试重建连接")
-            g.restoreAfterProcessRestart("START_STICKY")
         }
         return START_STICKY
     }
@@ -152,13 +118,6 @@ class ConnService : Service() {
     }
 
     override fun onDestroy() {
-        aclReceiver?.let {
-            try {
-                unregisterReceiver(it)
-            } catch (_: Exception) {
-            }
-            aclReceiver = null
-        }
         inForeground = false
         super.onDestroy()
     }

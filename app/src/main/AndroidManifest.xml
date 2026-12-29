@@ -37,6 +37,14 @@
             android:stopWithTask="false" />
 
         <receiver
+            android:name=".bluetooth.AclWakeReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
             android:name=".widget.TwsWidget"
             android:exported="false"
             android:label="TWS 轻控">

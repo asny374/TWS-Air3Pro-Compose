@@ -123,6 +123,44 @@ fun HomeScreen(
             return
         }
 
+        if (st.fgFailed) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+            ) {
+                Text(
+                    text = "后台保活服务未能启动，退到后台可能被系统断开（请在设置中关闭电池优化并开启通知权限）",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                )
+            }
+        }
+
+        if (!st.connected && !st.connecting && !st.reconnecting &&
+            st.statusText.isNotEmpty() && st.statusText != "未连接" && st.statusText != "已断开"
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+            ) {
+                Text(
+                    text = vm.humanStatus(st.statusText),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                )
+            }
+        }
+
         if (!st.connected && (st.connecting || st.reconnecting)) {
             SectionCard(if (st.reconnecting) "等待耳机回来" else "连接中…") {
                 Row(verticalAlignment = Alignment.CenterVertically) {

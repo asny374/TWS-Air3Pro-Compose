@@ -179,7 +179,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         } else if (fgsBucket == 0 && lastFgsBucket != 0) {
             lastFgsBucket = 0
-            if (!st.connected && !st.connecting && !st.reconnecting && gaia.isManualDisconnect()) {
+            if (!st.connected && !st.connecting && !st.reconnecting) {
                 gaia.stopForegroundService()
             }
         }
