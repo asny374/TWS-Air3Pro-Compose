@@ -34,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.asny374.twsair3pro.bluetooth.GaiaState
@@ -151,11 +152,13 @@ fun StatsScreen(
                         pred >= 0 -> UsageTracker.fmtDur(pred * 60000L)
                         else -> "学习中"
                     },
+                    subValue = if (st.usable && st.noiseMode in 0..2) "按${HabitTracker.ancName(st.noiseMode)}档" else null,
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
                     title = "近 7 天使用",
-                    value = "${UsageTracker.fmtDur(sum.weekMs)} · ${sum.weekCount}次",
+                    value = UsageTracker.fmtDur(sum.weekMs),
+                    subValue = "共 ${sum.weekCount} 次",
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -166,12 +169,14 @@ fun StatsScreen(
             ) {
                 MetricTile(
                     title = "累计使用",
-                    value = "${UsageTracker.fmtDur(sum.totalMs)} · ${sum.count}次",
+                    value = UsageTracker.fmtDur(sum.totalMs),
+                    subValue = "共 ${sum.count} 次",
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
                     title = "最长单次",
                     value = UsageTracker.fmtDur(sum.longestMs),
+                    subValue = "单次最高纪录",
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -463,7 +468,12 @@ fun StatsScreen(
 }
 
 @Composable
-private fun MetricTile(title: String, value: String, modifier: Modifier = Modifier) {
+private fun MetricTile(
+    title: String,
+    value: String,
+    subValue: String? = null,
+    modifier: Modifier = Modifier
+) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = RoundedCornerShape(14.dp),
@@ -473,7 +483,9 @@ private fun MetricTile(title: String, value: String, modifier: Modifier = Modifi
             Text(
                 text = title,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Spacer(Modifier.height(2.dp))
             Text(
@@ -481,8 +493,18 @@ private fun MetricTile(title: String, value: String, modifier: Modifier = Modifi
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
+            if (!subValue.isNullOrEmpty()) {
+                Text(
+                    text = subValue,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

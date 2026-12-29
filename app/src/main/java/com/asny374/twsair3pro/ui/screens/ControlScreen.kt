@@ -340,6 +340,42 @@ fun ControlScreen(
                 Spacer(Modifier.height(10.dp))
                 FilledTonalButton(onClick = { vm.refreshDual() }) { Text("刷新双连") }
             }
+
+            SectionCard("固件与设备信息") {
+                Text(
+                    text = "固件版本：${st.fwDisplayText}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (ui.devMode) {
+                    Spacer(Modifier.height(4.dp))
+                    val primaryStr = when (st.primary) { 0 -> "左耳"; 1 -> "右耳"; else -> if (st.primary >= 0) st.primary.toString() else "未知" }
+                    if (st.model >= 0) {
+                        Text("型号码：${st.model} · 主耳：$primaryStr", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (st.project.isNotEmpty() || st.platform.isNotEmpty()) {
+                        Text("项目 / 平台：${st.project.ifEmpty { "-" }} / ${st.platform.ifEmpty { "-" }}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (st.sn.isNotEmpty()) {
+                        Text("序列号 SN：${st.sn}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (st.localMac.isNotEmpty()) {
+                        Text("本机地址：${st.localMac}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (st.caps.isNotEmpty()) {
+                        Text("能力表：${st.caps}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    FilledTonalButton(onClick = {
+                        vm.gaia.sendForce(521)
+                        vm.gaia.sendForce(630)
+                        vm.gaia.sendForce(539)
+                        vm.gaia.sendForce(533)
+                        vm.gaia.sendForce(541)
+                        vm.showFeedback("正在刷新硬件信息…", toastToo = false)
+                    }) { Text("刷新硬件信息") }
+                }
+            }
         }
     }
 }

@@ -169,7 +169,29 @@ fun HomeScreen(
                 val raw = try { ad.bondedDevices?.toList().orEmpty() } catch (_: SecurityException) { emptyList() }
                 raw.sortedByDescending { earbudRank(it, vm.gaia.lastMac()) }
             }
-            SectionCard("选择已配对设备") {
+            SectionCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "选择已配对设备",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            refreshListTick++
+                            vm.showFeedback("已刷新配对列表", toastToo = false)
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) { Text("刷新", style = MaterialTheme.typography.labelMedium) }
+                }
                 val lastMac = vm.gaia.lastMac()
                 var lastShown = bonded.any { it.address.equals(lastMac, ignoreCase = true) }
 
@@ -179,27 +201,29 @@ fun HomeScreen(
                         lastShown = true
                         val name = safeDeviceName(fallbackDev).ifEmpty { st.deviceName.ifEmpty { "上次耳机" } }
                         val isTargetConnecting = st.connecting && fallbackDev.address.equals(st.deviceMac, true)
-                        DeviceRow(name, isTargetConnecting) { vm.connectDevice(fallbackDev, byUser = true) }
+                        DeviceRow(name, isLast = true, connecting = isTargetConnecting) {
+                            vm.connectDevice(fallbackDev, byUser = true)
+                        }
                     }
                 }
 
                 for (dev in bonded) {
                     val name = safeDeviceName(dev).ifEmpty { dev.address }
+                    val isLast = dev.address.equals(lastMac, ignoreCase = true)
                     val isTargetConnecting = st.connecting && dev.address.equals(st.deviceMac, true)
-                    DeviceRow(name, isTargetConnecting) { vm.connectDevice(dev, byUser = true) }
+                    DeviceRow(name, isLast = isLast, connecting = isTargetConnecting) {
+                        vm.connectDevice(dev, byUser = true)
+                    }
                 }
 
                 if (bonded.isEmpty() && !lastShown) {
                     Text(
-                        text = "还没有已配对设备。先打开耳机盒盖让耳机进入配对，再到系统蓝牙里配对，回来点「刷新列表」。",
+                        text = "还没有已配对设备。先打开耳机盒盖让耳机进入配对，再到系统蓝牙里配对，回来点「刷新」。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onOpenBtSettings) { Text("去系统蓝牙配对") }
-                        OutlinedButton(onClick = { refreshListTick++ }) { Text("刷新列表") }
-                    }
+                    Button(onClick = onOpenBtSettings) { Text("去系统蓝牙配对") }
                 }
             }
             return
@@ -416,6 +440,14 @@ fun HomeScreen(
                     modifier = Modifier.weight(1f)
                 )
             }
+            if (ancUnknown && !ancPending) {
+                Text(
+                    text = "还没读到当前降噪模式，点击上方任意一档即可直接切换。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 4.dp)
+                )
+            }
         }
 
         // ==================== 快捷开关双瓷砖（首页直达） ====================
@@ -433,7 +465,10 @@ fun HomeScreen(
                     if (st.lowLatency == 0 || st.lowLatency == 1) {
                         val next = if (st.lowLatency == 1) 0 else 1
                         vm.switchOp("lowlat", "游戏低延迟", 337, 593, next) { vm.gaia.st.lowLatency }
-                    } else vm.gaia.sendForce(593)
+                    } else {
+                        vm.gaia.sendForce(593)
+                        vm.showFeedback("正在读取游戏低延迟状态…", toastToo = false)
+                    }
                 },
                 modifier = Modifier.weight(1f)
             )
@@ -445,7 +480,10 @@ fun HomeScreen(
                     if (st.wearMonitor == 0 || st.wearMonitor == 1) {
                         val next = if (st.wearMonitor == 1) 0 else 1
                         vm.switchOp("wear", "入耳检测", 259, 515, next) { vm.gaia.st.wearMonitor }
-                    } else vm.gaia.sendForce(515)
+                    } else {
+                        vm.gaia.sendForce(515)
+                        vm.showFeedback("正在读取入耳检测状态…", toastToo = false)
+                    }
                 },
                 modifier = Modifier.weight(1f)
             )
@@ -638,21 +676,40 @@ private fun QuickToggleTile(
 }
 
 @Composable
-private fun DeviceRow(name: String, connecting: Boolean, onConnect: () -> Unit) {
+private fun DeviceRow(name: String, isLast: Boolean, connecting: Boolean, onConnect: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = name,
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = name,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (isLast) {
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = "上次",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        }
         Spacer(Modifier.width(8.dp))
         Button(
             onClick = onConnect,

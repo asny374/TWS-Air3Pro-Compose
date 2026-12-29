@@ -222,7 +222,10 @@ fun AncDonutChart(
                     startAngle += sweep
                 }
             }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(
+                modifier = Modifier.padding(horizontal = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
                 Text(
                     text = "总计",
                     fontSize = 10.sp,
@@ -230,10 +233,12 @@ fun AncDonutChart(
                 )
                 Text(
                     text = UsageTracker.fmtDur(total),
-                    style = MaterialTheme.typography.labelMedium,
+                    fontSize = 11.sp,
+                    lineHeight = 13.sp,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface,
-                    textAlign = TextAlign.Center
+                    textAlign = TextAlign.Center,
+                    maxLines = 2
                 )
             }
         }
@@ -434,5 +439,33 @@ fun HourlyHeatmapChart(
                 )
             }
         }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            LegendItem(color = peakColor, label = "常用高峰")
+            LegendItem(color = normalColor, label = "普通记录")
+            LegendItem(color = nowColor, label = "当前时段", round = true)
+        }
+    }
+}
+
+@Composable
+private fun LegendItem(color: Color, label: String, round: Boolean = false) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(if (round) CircleShape else androidx.compose.foundation.shape.RoundedCornerShape(2.dp))
+                .background(color)
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }

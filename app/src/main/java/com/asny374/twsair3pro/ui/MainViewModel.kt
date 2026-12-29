@@ -112,6 +112,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var findStartedAt = 0L
     private var findAutoStopJob: Job? = null
     private val findStopJobs = mutableListOf<Job>()
+    private var pendingDisconnectJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -275,11 +276,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         Thread.sleep(800L)
                     } catch (_: Exception) {
                     }
-                    // 校验代次，防止 800ms 内重新打开 App 并连接后被误断
-                    if (gaia.gen() == gen) gaia.disconnectManual()
+                    // 校验代次，且使用 disconnectQuiet 不锁死下次启动自动连接
+                    if (gaia.gen() == gen) gaia.disconnectQuiet("应用退出")
                 }, "find-stop-disconnect").start()
             } else {
-                gaia.disconnectManual()
+                gaia.disconnectQuiet("应用退出")
             }
         }
     }
@@ -340,6 +341,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnectByUser() {
+        if (pendingDisconnectJob?.isActive == true) return
         userConnectPending = false
         val ringing = stopFindBeforeDisconnect()
         val doDisc = {
@@ -348,9 +350,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showFeedback("已断开", toastToo = true)
         }
         if (ringing) {
-            showFeedback("正在停止响铃…", toastToo = false)
+            showFeedback("正在停止响铃并断开…", toastToo = false)
             val gen = gaia.gen()
-            viewModelScope.launch {
+            pendingDisconnectJob = viewModelScope.launch {
                 delay(800L)
                 if (gaia.gen() == gen) doDisc()
             }
@@ -551,10 +553,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ft = _uiState.value.findTarget
         val fs = gaia.st.findState
         if (gaia.st.connected && (ft == 2 || ft == 4 || fs == 1 || fs == 2 || fs == 4)) {
-            gaia.log("断开前先发停止查找（左停+右停+双停）")
+            gaia.log("断开前分步发停止查找（0ms左停 / 250ms右停 / 500ms双停）")
+            val gen = gaia.gen()
             gaia.send(288, 3)
-            gaia.send(288, 5)
-            gaia.send(288, 0)
+            Thread({
+                try {
+                    Thread.sleep(250L)
+                    if (gaia.gen() == gen && gaia.st.connected) gaia.send(288, 5)
+                    Thread.sleep(250L)
+                    if (gaia.gen() == gen && gaia.st.connected) gaia.send(288, 0)
+                } catch (_: Exception) {
+                }
+            }, "find-stop-seq").start()
             _uiState.update { it.copy(findTarget = 0) }
             return true
         }

@@ -363,8 +363,14 @@ class GaiaClient private constructor(context: Context) {
         }
     }
 
+    private fun isBluetoothEnabled(): Boolean = try {
+        ctx.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+    } catch (_: Exception) {
+        false
+    }
+
     fun restoreAfterProcessRestart(why: String): Boolean {
-        if (isManualDisconnect() || st.connected || st.connecting || st.reconnecting) return false
+        if (!isBluetoothEnabled() || isManualDisconnect() || st.connected || st.connecting || st.reconnecting) return false
         val mac = lastMac()
         if (mac.isEmpty()) return false
         synchronized(this) {
@@ -396,6 +402,7 @@ class GaiaClient private constructor(context: Context) {
     }
 
     fun onForegroundResume() {
+        if (!isBluetoothEnabled()) return
         val dev: BluetoothDevice
         synchronized(this) {
             if (st.connected || st.connecting || st.reconnecting || isManualDisconnect()) return
@@ -569,6 +576,7 @@ class GaiaClient private constructor(context: Context) {
     }
 
     fun preconnectIfPeak() {
+        if (!isBluetoothEnabled()) return
         val dev = lastDevice ?: return
         if (!HabitTracker.isPeakOrNext(ctx) || !aclConnected || isManualDisconnect() ||
             st.connected || st.connecting
@@ -791,9 +799,9 @@ class GaiaClient private constructor(context: Context) {
                 }
                 val batchMs = RefreshCfg.batchMs(ctx)
                 val batch = if (devMode()) {
-                    intArrayOf(514, 515, 516, 517, 519, 521, 630, 525, 560)
+                    intArrayOf(514, 515, 516, 517, 519, 521, 630, 525, 560, 593)
                 } else {
-                    intArrayOf(514, 515, 516, 517, 519, 521, 525, 560)
+                    intArrayOf(514, 515, 516, 517, 519, 521, 525, 560, 593)
                 }
                 send(10, 768, ByteArray(0))
                 for (c in batch) {
@@ -890,6 +898,30 @@ class GaiaClient private constructor(context: Context) {
         log("手动断开，自动重连已取消")
         notifyWidget()
         return was
+    }
+
+    /** 静默释放连接（如未开保活时正常退出 App）：断开链路但不写入手动断开锁，下次打开仍可自动连接。 */
+    fun disconnectQuiet(reason: String = "应用退出") {
+        val was: Boolean
+        synchronized(this) {
+            was = st.connected || st.connecting || st.reconnecting
+            reconnectGen.incrementAndGet()
+            closeSocketsLocked()
+            _state.update {
+                it.copy(
+                    connected = false,
+                    connecting = false,
+                    reconnecting = false,
+                    handshakeOk = false,
+                    linkAlive = false,
+                    statusText = "未连接"
+                )
+            }
+        }
+        if (was) UsageTracker.onDisconnect(ctx, reason)
+        stopForegroundService()
+        log("静默释放连接（$reason），保留下次自动重连")
+        notifyWidget()
     }
 
     private fun scheduleReconnectOrFail(failText: String, expectGen: Int) {
