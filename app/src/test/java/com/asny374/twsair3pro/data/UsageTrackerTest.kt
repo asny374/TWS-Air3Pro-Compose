@@ -1,5 +1,7 @@
 package com.asny374.twsair3pro.data
 
+import android.content.SharedPreferences
+import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -7,6 +9,66 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UsageTrackerTest {
+
+    // JVM 测试只模拟迁移和充电推断用到的接口，apply 时才提交这批编辑。
+    private fun preferences(values: MutableMap<String, Any>): SharedPreferences {
+        val edits = mutableMapOf<String, Any?>()
+        return Proxy.newProxyInstance(
+            javaClass.classLoader,
+            arrayOf(SharedPreferences::class.java, SharedPreferences.Editor::class.java)
+        ) { proxy, method, args ->
+            when (method.name) {
+                "getString", "getLong", "getInt" -> values[args[0]] ?: args[1]
+                "edit" -> proxy
+                "putString", "putLong", "putInt" -> proxy.also { edits[args[0] as String] = args[1] }
+                "remove" -> proxy.also { edits[args[0] as String] = null }
+                "apply" -> {
+                    edits.forEach { (k, v) -> if (v == null) values.remove(k) else values[k] = v }
+                    edits.clear()
+                }
+                else -> error("Unexpected call: ${method.name}")
+            }
+        } as SharedPreferences
+    }
+
+    @Test
+    fun legacyHistoryAndReminderCooldownFollowKnownOwnerOnly() {
+        val a = "AA:BB:CC:DD:EE:FF"
+        val b = "BB:BB:CC:DD:EE:FF"
+        for (ownerKey in listOf(null, "lastMac", "cacheMac")) {
+            val values = mutableMapOf<String, Any>(
+                "targetMac" to b, "usageSessions" to "legacy", "usageLowRemindAt" to 123L
+            )
+            if (ownerKey != null) values[ownerKey] = a
+            val prefs = preferences(values)
+            val ed = prefs.edit()
+            UsageTracker.migrateLegacyHistory(prefs, ed)
+            ed.apply()
+
+            val owner = if (ownerKey == null) "" else a
+            assertEquals("legacy", values[UsageTracker.historyKey("usageSessions", owner)])
+            assertEquals(123L, values[UsageTracker.historyKey("usageLowRemindAt", owner)])
+            assertFalse(UsageTracker.historyKey("usageSessions", b) in values)
+            assertFalse(UsageTracker.historyKey("usageLowRemindAt", b) in values)
+            assertEquals(ownerKey == null, "usageSessions" in values)
+        }
+    }
+
+    @Test
+    fun shortSessionCannotInferTheSameChargeTwice() {
+        val last = UsageTracker.Session(end = 10_000L, eL = 20, eR = 25, eCase = 30, eCaseAt = 9_000L)
+        val prefs = preferences(mutableMapOf("usageBaselineEnd" to last.end))
+        fun eligible() = UsageTracker.eligibleBaseline(last, prefs.getLong("usageBaselineEnd", 0L))
+        assertTrue(eligible())
+        UsageTracker.inferCharge(prefs.edit(), last)
+        assertEquals(last.end, prefs.getLong("usagePendingChargeFrom", 0L))
+        assertEquals(last.eL, prefs.getInt("usagePendingChargeL", -1))
+        assertEquals(last.eCaseAt, prefs.getLong("usagePendingCaseFrom", 0L))
+        // 耳机首帧已结算，但盒电量尚未到达。本次连接不足一分钟，重连时仍是同一条历史。
+        prefs.edit().remove("usagePendingChargeFrom").apply()
+        assertFalse(eligible())
+        assertEquals(last.eCase, prefs.getInt("usagePendingChargeCase", -1))
+    }
 
     @Test
     fun historyAndEstimatesAreIsolatedByNormalizedDeviceAddress() {

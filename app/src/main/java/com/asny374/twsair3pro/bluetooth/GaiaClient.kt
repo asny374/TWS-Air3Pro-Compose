@@ -1208,7 +1208,7 @@ class GaiaClient private constructor(context: Context) {
             }
             gen = reconnectGen.incrementAndGet()
             closeSocketsLocked()
-            UsageTracker.selectDevice(ctx, dev.address)
+            if (switchedDevice) UsageTracker.onDisconnect(ctx, "切换设备")
             lastDevice = dev
             targetMac = dev.address
             recordSensitiveMac(dev.address)
@@ -1228,8 +1228,11 @@ class GaiaClient private constructor(context: Context) {
             _state.update { cur ->
                 val base = if (switchedDevice) GaiaState(reconnectAttempt = cur.reconnectAttempt) else cur
                 base.copy(
+                    cachedBat = base.batL >= 0 || base.batR >= 0 || base.batCase >= 0,
                     batCaseLive = false,
                     chargeBits = 0,
+                    lastProbeAt = 0L,
+                    ancConfirmedAt = 0L,
                     linkAlive = false,
                     connecting = true,
                     connected = false,
@@ -1727,13 +1730,18 @@ class GaiaClient private constructor(context: Context) {
         payload: ByteArray,
         forceQuery: Boolean = false,
         timeoutMs: Long = 3_000L,
+        expectedGen: Int? = null,
         onFlushed: (() -> Unit)? = null
     ): Result<Unit> {
         val deferred = CompletableDeferred<Result<Unit>>()
-        val (status, outFrame) = sendInternal(vendor, cmd, payload, forceQuery = forceQuery) { ok, err ->
+        val (status, outFrame) = sendInternal(vendor, cmd, payload, forceQuery, expectedGen) { ok, err ->
             if (!deferred.isCompleted) {
-                if (ok) onFlushed?.invoke()
-                deferred.complete(if (ok) Result.success(Unit) else Result.failure(IllegalStateException(err ?: "发送失败")))
+                val result = if (ok) {
+                    runCatching<Unit> { onFlushed?.invoke() }
+                } else {
+                    Result.failure(IllegalStateException(err ?: "发送失败"))
+                }
+                deferred.complete(result)
             }
         }
         return when (status) {
@@ -1848,6 +1856,7 @@ class GaiaClient private constructor(context: Context) {
         cmd: Int,
         payload: ByteArray,
         forceQuery: Boolean,
+        expectedGen: Int? = null,
         onWritten: ((Boolean, String?) -> Unit)?
     ): Pair<EnqueueStatus, OutFrame?> {
         if (payload.size > 255) {
@@ -1855,6 +1864,8 @@ class GaiaClient private constructor(context: Context) {
             return EnqueueStatus.FAILED to null
         }
         val gen = reconnectGen.get()
+        // 在持锁取出输出流时再次核对连接，防止停铃或刷新指令发给刚切换的耳机。
+        if (expectedGen != null && expectedGen != gen) return EnqueueStatus.FAILED to null
         val o = out
         if (o == null || (!st.connected && !st.connecting)) {
             log("未连接，丢弃 cmd=$cmd")
@@ -2043,9 +2054,8 @@ class GaiaClient private constructor(context: Context) {
                 heartbeatPolicy.onValidRx()
                 _state.update { it.copy(lastRxAt = now, linkAlive = true) }
                 sendTime()
-                return
-            }
-            if (cmd == 16387 && vendor == 27) {
+                shouldNotifyWidget = true
+            } else if (cmd == 16387 && vendor == 27) {
                 heartbeatPolicy.onValidRx()
                 _state.update { it.copy(lastRxAt = now, linkAlive = true, lastEvent = "事件码 ${u(p, 0)}") }
                 send(27, 16387 or 0x8000, byteArrayOf(0))
@@ -2092,6 +2102,11 @@ class GaiaClient private constructor(context: Context) {
                     heartbeatPolicy.onValidRx()
                     lastRespAt[cmd] = now
                     firstHandshake = !st.handshakeOk
+                    // 握手失败时保留上次设备的统计归属。迁移旧记录必须早于覆盖 lastMac。
+                    if (firstHandshake) {
+                        UsageTracker.selectDevice(ctx, targetMac)
+                        UsageTracker.onConnect(ctx)
+                    }
                     _state.update {
                         it.copy(
                             gaiaVer = gaiaVer,
@@ -2122,7 +2137,6 @@ class GaiaClient private constructor(context: Context) {
                                 .putString("cacheMac", targetMac)
                                 .apply()
                         }
-                        UsageTracker.onConnect(ctx)
                         startBatPoll(gen)
                         startHeartbeat(gen)
                         // 握手通过后再发首屏查询批，彻底消除握手前状态污染

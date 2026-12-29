@@ -401,10 +401,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var prefix = ""
             if (ringing) {
                 if (manual) showFeedback("正在停止响铃并断开…", toastToo = false)
-                val stop = withTimeoutOrNull(2500L) {
-                    writeFindStop(FindStopSequence(), gen)
-                }
-                if (stop == null || stop.isFailure) {
+                if (writeFindStop(FindStopSequence(), gen).isFailure) {
                     prefix = "停止响铃发送失败，"
                     gaia.log("断开前停铃未全部写出")
                 }
@@ -484,7 +481,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!isOpActive(op) || gaia.gen() != op.gen) return@launch
                 val cmd = RefreshTracker.commandFor(token)
                 val payload = if (cmd == 561) byteArrayOf((token % 10).toByte()) else byteArrayOf()
-                val result = gaia.sendAwaitWrite(27, cmd, payload, forceQuery = true) {
+                val result = gaia.sendAwaitWrite(27, cmd, payload, forceQuery = true, expectedGen = op.gen) {
                     tracker.onWritten(token, System.currentTimeMillis())
                 }
                 if (result.isFailure) tracker.markWriteFailed(token)
@@ -502,11 +499,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun finishRefresh(op: PendingOp, tracker: RefreshTracker) {
+        if (op.gen != gaia.gen()) {
+            failOp(op, "${op.label}失败：连接已切换")
+            return
+        }
         when (val result = tracker.evaluateTimeout()) {
             RefreshTracker.Outcome.Complete -> succeedOp(op)
             is RefreshTracker.Outcome.ExtensionsMissing -> {
                 val detail = when {
-                    result.failedWrites.isNotEmpty() -> "部分扩展项发送失败"
+                    result.failedWrites.isNotEmpty() -> "部分扩展项未写出"
                     result.unanswered.isNotEmpty() -> "部分扩展项未返回"
                     else -> "设备未提供部分扩展项"
                 }
@@ -534,6 +535,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshGestures() {
         runRefreshOp("ref_gest", "手势配置", required = setOf(514, 5615, 5616))
+    }
+
+    fun refreshQuickToggles() {
+        runRefreshOp("ref_quick", "快捷开关", required = setOf(515, 593))
     }
 
     fun refreshFeatures() {
@@ -676,7 +681,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(findTarget = 0) }
         }
         viewModelScope.launch {
-            val res = if (stop != null) writeFindStop(stop, op.gen, op) else gaia.sendAwaitWrite(288, code)
+            val res = if (stop != null) writeFindStop(stop, op.gen, op)
+            else gaia.sendAwaitWrite(27, 288, byteArrayOf(code.toByte()), expectedGen = op.gen)
             if (!isOpActive(op)) return@launch
             if (res.isFailure) {
                 failOp(op, "${name}失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
@@ -692,9 +698,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun writeFindStop(stop: FindStopSequence, gen: Int, op: PendingOp? = null): Result<Unit> =
-        stop.write(canSend = { gaia.gen() == gen && gaia.usable() && (op == null || isOpActive(op)) }) { code, onFlushed ->
-            gaia.sendAwaitWrite(27, 288, byteArrayOf(code.toByte()), onFlushed = onFlushed)
-        }
+        withTimeoutOrNull(2_500L) {
+            stop.write(canSend = { gaia.gen() == gen && gaia.usable() && (op == null || isOpActive(op)) }) { code, onFlushed ->
+                gaia.sendAwaitWrite(27, 288, byteArrayOf(code.toByte()), expectedGen = gen, onFlushed = onFlushed)
+            }
+        } ?: Result.failure(IllegalStateException("停铃指令写出超时"))
 
     private fun clearFindState() {
         findAutoStopJob?.cancel()

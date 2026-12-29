@@ -77,6 +77,25 @@ class RefreshAndFindTest {
     }
 
     @Test
+    fun coreFailureDoesNotWaitForSilentExtensionsOrCountOptionalSuccessAsCore() {
+        val version = RefreshTracker(setOf(521), 100L, setOf(630))
+        version.onWritesFinished(1_000L)
+        version.onResponse(521, -1, true, 1, 120L)
+        assertEquals(0L, version.settleDelayMs(1_010L))
+        val failed = version.evaluateTimeout() as RefreshTracker.Outcome.Incomplete
+        assertEquals(setOf(521), failed.rejected)
+
+        val battery = RefreshTracker(setOf(519), 100L, setOf(525))
+        battery.markWriteFailed(519)
+        battery.onResponse(525, -1, true, 0, 120L)
+        battery.onWritesFinished(1_000L)
+        assertEquals(0L, battery.settleDelayMs(1_010L))
+        val outcome = battery.evaluateTimeout() as RefreshTracker.Outcome.Incomplete
+        assertTrue(outcome.received.isEmpty())
+        assertEquals(setOf(519), outcome.failedWrites)
+    }
+
+    @Test
     fun optionalWriteFailureIsNotReportedAsUnsupported() {
         val tracker = RefreshTracker(setOf(519), 100L, setOf(525))
         tracker.onWritesFinished(1_000L)

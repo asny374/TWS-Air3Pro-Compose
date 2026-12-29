@@ -28,6 +28,7 @@ object UsageTracker {
     private const val KEEP_MS = 90L * 24 * 3600 * 1000
     private const val MERGE_GAP_MS = 3 * 60 * 1000L
     private const val LOW_REMIND_COOLDOWN = 2 * 3600 * 1000L
+    private const val LOW_REMIND_AT = "usageLowRemindAt"
     private const val DEVICE_KEY = "usageDevice"
     private const val BASELINE_END = "usageBaselineEnd"
     private const val HISTORY_PREFIX = "usageByDevice/"
@@ -67,6 +68,17 @@ object UsageTracker {
         remove("usageCur").remove("usageCurSeen").remove("usageCurSegStart")
             .remove("usageCurAncMode").remove("usageCurAncStart")
 
+    internal fun migrateLegacyHistory(p: SharedPreferences, ed: SharedPreferences.Editor) {
+        // 删除配对后可能已无旧设备地址。保留无归属的原始记录，不能将其算到新耳机名下。
+        val owner = p.getString("lastMac", null).orEmpty().ifBlank { p.getString("cacheMac", null).orEmpty() }
+        if (owner.isBlank()) return
+        for (field in historyFields) {
+            p.getString(field, null)?.let { ed.putString(historyKey(field, owner), it).remove(field) }
+        }
+        val lastReminder = p.getLong(LOW_REMIND_AT, 0L)
+        if (lastReminder > 0L) ed.putLong(historyKey(LOW_REMIND_AT, owner), lastReminder).remove(LOW_REMIND_AT)
+    }
+
     /** 在新连接的首帧之前切换。先用原设备的键收尾和落盘，再一次性更换统计归属。 */
     @Synchronized
     fun selectDevice(c: Context, deviceMac: String) {
@@ -77,13 +89,7 @@ object UsageTracker {
         ensureLoaded(c)
         onDisconnect(c, "切换设备")
         val ed = p.edit()
-        if (previous == null) {
-            // 旧版未记录每条数据的 MAC，首次升级按最近成功连接的耳机保留历史。
-            val owner = p.getString("lastMac", null).orEmpty().ifBlank { mac }
-            for (field in historyFields) {
-                p.getString(field, null)?.let { ed.putString(historyKey(field, owner), it).remove(field) }
-            }
-        }
+        if (previous == null) migrateLegacyHistory(p, ed)
         ed.resetBaselines().putString(DEVICE_KEY, mac).apply()
         resetCaches()
     }
@@ -487,14 +493,15 @@ object UsageTracker {
                 saveCur(c, force = true)
                 return
             }
-            inferCharge(c, last)
+            inferCharge(prefs(c).edit(), last)
         }
         cur = Session(start = now, segStart = now, ancSegStart = now)
         saveCur(c, force = true)
     }
 
-    private fun inferCharge(c: Context, last: Session) {
-        val ed = prefs(c).edit()
+    internal fun inferCharge(ed: SharedPreferences.Editor, last: Session) {
+        // 将基线一次性转为待结算记录，避免短会话未保存时重连再次推断同一次充电。
+        ed.remove(BASELINE_END)
             .putLong("usagePendingChargeFrom", last.end)
             .putInt("usagePendingChargeL", last.eL)
             .putInt("usagePendingChargeR", last.eR)
@@ -752,7 +759,8 @@ object UsageTracker {
         val mins = predictMinutes(c, l, r, mode)
         val low = minBat <= 20 || (mins in 0..30)
         if (!low) return
-        val last = prefs(c).getLong("usageLowRemindAt", 0L)
+        val reminderKey = historyKey(c, LOW_REMIND_AT)
+        val last = prefs(c).getLong(reminderKey, 0L)
         if (now - last < LOW_REMIND_COOLDOWN) return
         try {
             // 先校验通知权限与服务可用性，再写入冷却时间戳，避免无权限时白白消耗冷却
@@ -773,7 +781,7 @@ object UsageTracker {
                 .setAutoCancel(true)
                 .build()
             nm.notify(7301, n)
-            prefs(c).edit().putLong("usageLowRemindAt", now).apply()
+            prefs(c).edit().putLong(reminderKey, now).apply()
         } catch (_: Exception) {
         }
     }
@@ -882,7 +890,7 @@ object UsageTracker {
         val p = prefs(c)
         val ed = p.edit()
         p.all.keys.filter { it.startsWith(HISTORY_PREFIX) || it in historyFields }.forEach { ed.remove(it) }
-        ed.clearCurrentSession().resetBaselines().remove("usageLowRemindAt").apply()
+        ed.clearCurrentSession().resetBaselines().remove(LOW_REMIND_AT).apply()
     }
 
     fun fmtDur(ms: Long): String {

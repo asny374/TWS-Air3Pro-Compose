@@ -48,8 +48,11 @@ internal class RefreshTracker(
     /** null 保留已有超时，0 立即结算。后续响应不能延长扩展项等待窗口。 */
     fun settleDelayMs(elapsedMs: Long): Long? {
         val deadline = extensionsDeadline ?: return null
-        if (tokens.all { it in received || it in rejected || it in failedWrites }) return 0L
-        return if (coreReady()) (deadline - elapsedMs).coerceAtLeast(0L) else null
+        fun answered(token: Int) = token in received || token in rejected || token in failedWrites
+        if (!requiredTokens.all(::answered)) return null
+        // 核心查询已确定失败时，静默的可选指令不会再改变结果。
+        if (!coreReady() || optionalTokens.all(::answered)) return 0L
+        return (deadline - elapsedMs).coerceAtLeast(0L)
     }
 
     fun markWriteFailed(token: Int) {
@@ -89,7 +92,7 @@ internal class RefreshTracker(
         }
         val missing = requiredTokens - received
         return Outcome.Incomplete(
-            received = received.toSet(),
+            received = requiredTokens.intersect(received),
             missing = missing,
             failedWrites = failedWrites.intersect(missing),
             rejected = rejected.intersect(missing)

@@ -458,7 +458,7 @@ fun HomeScreen(
         // ==================== 降噪模式大图标 2x2 可视化卡片 ====================
         val ancUnknown = !(st.noiseMode == 1 || st.noiseMode == 2 ||
             (st.noiseMode == 0 && (st.ancLevel == 1 || st.ancLevel == 4)))
-        val ancConfirmedThisConn = st.usable && st.ancConfirmedAt > 0L && st.ancConfirmedAt >= st.handshakeAt
+        val ancConfirmedThisConn = rxFresh && st.ancConfirmedAt > 0L && st.ancConfirmedAt >= st.handshakeAt
         val ancPending = "noise" in ui.pendingKeys
         val ancTitle = "降噪模式" + when {
             ancPending -> "（切换中…）"
@@ -576,7 +576,7 @@ fun HomeScreen(
                         val next = if (st.lowLatency == 1) 0 else 1
                         vm.switchOp("lowlat", "游戏低延迟", 337, 593, next) { vm.gaia.st.lowLatency }
                     } else {
-                        vm.refreshFeatures()
+                        vm.refreshQuickToggles()
                     }
                 },
                 modifier = Modifier.weight(1f)
@@ -592,7 +592,7 @@ fun HomeScreen(
                         val next = if (st.wearMonitor == 1) 0 else 1
                         vm.switchOp("wear", "入耳检测", 259, 515, next) { vm.gaia.st.wearMonitor }
                     } else {
-                        vm.refreshFeatures()
+                        vm.refreshQuickToggles()
                     }
                 },
                 modifier = Modifier.weight(1f)
