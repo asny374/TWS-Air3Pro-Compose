@@ -77,21 +77,43 @@ class GaiaClient private constructor(context: Context) {
             val raw: ByteArray
         )
 
+        internal data class ExtractResult(
+            val frames: List<ParsedFrame>,
+            val consumed: Int,
+            val droppedBadVersion: Int = 0,
+            val droppedBadFlags: Int = 0,
+            val droppedBadVendor: Int = 0,
+            val droppedBadChecksum: Int = 0,
+            val droppedOversize: Int = 0
+        )
+
         /**
-         * 纯函数帧提取器（供单测直接调用）：
-         * - 校验版本(3/4)、flags(仅 bit0 校验和 / bit1 长度扩展)、vendor(10/27) 提前跳过假 0xFF 帧头；
-         * - 若 flags bit0 置位，校验末字节异或校验和，不匹配则跳过 1 字节重同步。
-         * 返回 Pair(解析出的帧列表, 剩余未消费的起始索引)。
+         * 纯函数帧提取器（条目 10，供运行期与单测直接调用）：
+         * - 严格先验版本(3/4)、flags(仅 bit0 校验和 / bit1 长度扩展)、长度上限(<=1024)、vendor(10/27) 与 vendor=10 指令合法性；
+         * - 假帧头立即跳过 1 字节重同步，不堵死后续有效帧；
+         * - 若 flags bit0 置位，校验末字节异或校验和，坏校验和丢弃并跳过 1 字节重同步；
+         * - 若发现疑似假帧头声明超长载荷导致截断，检查其后是否存在完整合法帧以防假帧头堵死解析。
          */
-        internal fun extractFrames(d: ByteArray): Pair<List<ParsedFrame>, Int> {
+        internal fun extractFramesDetailed(d: ByteArray): ExtractResult {
             val out = mutableListOf<ParsedFrame>()
             var i = 0
+            var badVer = 0
+            var badFlags = 0
+            var badVendor = 0
+            var badChecksum = 0
+            var oversize = 0
             while (i < d.size) {
                 while (i < d.size && (d[i].toInt() and 0xFF) != 0xFF) i++
                 if (d.size - i < 8) break
                 val ver = d[i + 1].toInt() and 0xFF
                 val flags = d[i + 2].toInt() and 0xFF
-                if ((ver != 3 && ver != 4) || (flags and 3.inv()) != 0) {
+                if (ver != 3 && ver != 4) {
+                    badVer++
+                    i++
+                    continue
+                }
+                if ((flags and 3.inv()) != 0) {
+                    badFlags++
                     i++
                     continue
                 }
@@ -105,31 +127,85 @@ class GaiaClient private constructor(context: Context) {
                     len = d[i + 3].toInt() and 0xFF
                     hdr = 8
                 }
+                if (len > 1024) {
+                    oversize++
+                    i++
+                    continue
+                }
                 val off = i + (hdr - 4)
                 val vendor = ((d[off].toInt() and 0xFF) shl 8) or (d[off + 1].toInt() and 0xFF)
-                // 提前过滤非法 vendor 与异常长度，防止假帧头堵死后续有效帧
-                if (len > 4096 || (vendor != 10 && vendor != 27)) {
+                val cmd = ((d[off + 2].toInt() and 0xFF) shl 8) or (d[off + 3].toInt() and 0xFF)
+                if (vendor != 10 && vendor != 27) {
+                    badVendor++
+                    i++
+                    continue
+                }
+                if (vendor == 10 && (cmd and 0x7FFF) != 768) {
+                    badVendor++
                     i++
                     continue
                 }
                 val hasChecksum = (flags and 1) != 0
                 val total = hdr + len + if (hasChecksum) 1 else 0
-                if (d.size - i < total) break
+                if (d.size - i < total) {
+                    // 防假帧头堵死：若当前帧未完整但后续字节里已有完整合法帧，说明当前 0xFF 是假帧头，跳过 1 字节继续
+                    if (hasCompleteFrameAhead(d, i + 1)) {
+                        badVendor++
+                        i++
+                        continue
+                    }
+                    break
+                }
                 if (hasChecksum) {
                     val expected = xorChecksum(d, i, total - 1)
                     val actual = d[i + total - 1].toInt() and 0xFF
                     if (expected != actual) {
+                        badChecksum++
                         i++
                         continue
                     }
                 }
-                val cmd = ((d[off + 2].toInt() and 0xFF) shl 8) or (d[off + 3].toInt() and 0xFF)
                 val payload = d.copyOfRange(i + hdr, i + hdr + len)
                 val frame = d.copyOfRange(i, i + total)
                 out.add(ParsedFrame(ver, vendor, cmd, payload, frame))
                 i += total
             }
-            return out to i
+            return ExtractResult(out, i, badVer, badFlags, badVendor, badChecksum, oversize)
+        }
+
+        private fun hasCompleteFrameAhead(d: ByteArray, start: Int): Boolean {
+            var j = start
+            while (j + 8 <= d.size) {
+                if ((d[j].toInt() and 0xFF) == 0xFF) {
+                    val v = d[j + 1].toInt() and 0xFF
+                    val fl = d[j + 2].toInt() and 0xFF
+                    if ((v == 3 || v == 4) && (fl and 3.inv()) == 0) {
+                        val hdr = if ((fl and 2) != 0) 9 else 8
+                        if (j + hdr <= d.size) {
+                            val ln = if (hdr == 9) {
+                                ((d[j + 3].toInt() and 0xFF) shl 8) or (d[j + 4].toInt() and 0xFF)
+                            } else {
+                                d[j + 3].toInt() and 0xFF
+                            }
+                            val off = j + (hdr - 4)
+                            val vend = ((d[off].toInt() and 0xFF) shl 8) or (d[off + 1].toInt() and 0xFF)
+                            val tot = hdr + ln + if ((fl and 1) != 0) 1 else 0
+                            if (ln <= 1024 && (vend == 10 || vend == 27) && j + tot <= d.size) {
+                                if ((fl and 1) == 0 || xorChecksum(d, j, tot - 1) == (d[j + tot - 1].toInt() and 0xFF)) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+                j++
+            }
+            return false
+        }
+
+        internal fun extractFrames(d: ByteArray): Pair<List<ParsedFrame>, Int> {
+            val res = extractFramesDetailed(d)
+            return res.frames to res.consumed
         }
 
         @Volatile
@@ -275,6 +351,11 @@ class GaiaClient private constructor(context: Context) {
         initialExhaustedAt = prefs.getLong("budgetExhaustedAt", 0L)
     )
     private val heartbeatPolicy = HeartbeatBackoffPolicy()
+    private val versionNegotiator = GaiaVersionNegotiator(object : GaiaVersionNegotiator.Store {
+        override fun getInt(key: String, def: Int): Int = prefs.getInt(key, def)
+        override fun putInt(key: String, value: Int) { prefs.edit().putInt(key, value).apply() }
+    })
+    private var handshakeTimeoutJob: Job? = null
 
     @Volatile private var appForeground = true
     @Volatile private var lastAclAt = 0L
@@ -747,6 +828,8 @@ class GaiaClient private constructor(context: Context) {
     }
 
     private fun saveCache(s: GaiaState) {
+        // 条目 10：握手未完成前严禁落盘，防止握手前查询/脏数据污染本地缓存
+        if (!s.handshakeOk) return
         val saveMode = if (lastConfirmedNoiseMode >= 0) lastConfirmedNoiseMode else prefs.getInt("cacheNoiseMode", -1)
         val saveLevel = if (lastConfirmedAncLevel >= 0) lastConfirmedAncLevel else prefs.getInt("cacheAncLevel", -1)
         val saveCase = if (s.batCaseLive) s.batCase else prefs.getInt("cacheBatCase", -1)
@@ -826,11 +909,8 @@ class GaiaClient private constructor(context: Context) {
         }
     }
 
-    private fun versionFor(cmd: Int): Int {
-        if (cmd == 768) return 4
-        if (framePolicy() == 0 && cmd in 514..519) return 4
-        return 3
-    }
+    private fun versionFor(cmd: Int): Int =
+        versionNegotiator.versionFor(cmd, framePolicy())
 
     fun connect(dev: BluetoothDevice, byUser: Boolean = true) {
         val gen: Int
@@ -938,18 +1018,14 @@ class GaiaClient private constructor(context: Context) {
                     scheduleReconnectOrFail("连接超时，可点连接重连", gen)
                     return@Thread
                 }
-                log("RFCOMM 已连上 ${st.deviceMac}，耗时 ${System.currentTimeMillis() - t0}ms，等待握手")
+                log("RFCOMM 已连上 ${st.deviceMac}，耗时 ${System.currentTimeMillis() - t0}ms，开始协议版本协商")
                 notifyWidget()
                 val fs = s
                 Thread({ readLoop(gen, fs) }, "gaia-reader").start()
-                scope.launch {
-                    delay(5000L)
-                    if (gen == reconnectGen.get() && st.connecting && !st.handshakeOk) {
-                        onLinkDead("握手超时", gen)
-                    }
-                }
-                // 先发握手 768，握手成功后由 firstHandshake 门控再发批查询
+                val hsVer = versionNegotiator.beginSession(dev.address, framePolicy())
+                log("发起握手 768（按 MAC 协商版本 v$hsVer）")
                 send(10, 768, ByteArray(0))
+                scheduleHandshakeTimeout(gen, hsVer)
             } catch (e: Exception) {
                 closeQuiet(s)
                 var timeout: Boolean
@@ -983,12 +1059,33 @@ class GaiaClient private constructor(context: Context) {
         }
     }
 
+    private fun scheduleHandshakeTimeout(gen: Int, tryingVer: Int) {
+        handshakeTimeoutJob?.cancel()
+        handshakeTimeoutJob = scope.launch {
+            delay(2500L)
+            if (gen != reconnectGen.get() || !st.connecting || st.handshakeOk) return@launch
+            when (val step = versionNegotiator.onHandshakeFailure("v$tryingVer 握手超时")) {
+                is GaiaVersionNegotiator.DowngradeResult.TryVersion -> {
+                    log(step.reason)
+                    send(10, 768, ByteArray(0))
+                    scheduleHandshakeTimeout(gen, step.ver)
+                }
+                is GaiaVersionNegotiator.DowngradeResult.Failed -> {
+                    log(step.reason)
+                    _state.update { it.copy(statusText = "协议版本协商失败") }
+                    onLinkDead(step.reason, gen)
+                }
+            }
+        }
+    }
+
     private fun closeSocketsLocked() {
         running = false
         batPollJob?.cancel()
         heartbeatJob?.cancel()
         batchJob?.cancel()
         aclReconnectJob?.cancel()
+        handshakeTimeoutJob?.cancel()
         closeQuiet(socket)
         socket = null
         closeQuiet(connectingSocket)
@@ -1392,8 +1489,14 @@ class GaiaClient private constructor(context: Context) {
             return
         }
         val d = buf.toByteArray()
-        val (frames, consumed) = extractFrames(d)
-        for (f in frames) {
+        val res = extractFramesDetailed(d)
+        if (res.droppedBadChecksum > 0 || res.droppedBadVersion > 0 || res.droppedBadFlags > 0 || res.droppedBadVendor > 0 || res.droppedOversize > 0) {
+            log(
+                "入站帧过滤：坏校验=${res.droppedBadChecksum} 坏版本=${res.droppedBadVersion} " +
+                    "坏标志=${res.droppedBadFlags} 假帧头=${res.droppedBadVendor} 超长=${res.droppedOversize}（已丢弃，不刷新心跳）"
+            )
+        }
+        for (f in res.frames) {
             if (gen != reconnectGen.get()) return
             try {
                 handle(gen, f.ver, f.vendor, f.cmd, f.payload, f.raw)
@@ -1402,7 +1505,7 @@ class GaiaClient private constructor(context: Context) {
             }
         }
         buf.reset()
-        if (consumed < d.size) buf.write(d, consumed, d.size - consumed)
+        if (res.consumed < d.size) buf.write(d, res.consumed, d.size - res.consumed)
     }
 
     private fun u(p: ByteArray, idx: Int): Int = if (idx < p.size) p[idx].toInt() and 0xFF else -1
@@ -1418,51 +1521,63 @@ class GaiaClient private constructor(context: Context) {
         synchronized(this) {
             if (gen != reconnectGen.get()) return
             val now = System.currentTimeMillis()
-            heartbeatPolicy.onValidRx()
-            _state.update { it.copy(lastRxAt = now, linkAlive = if (it.handshakeOk) true else it.linkAlive) }
-
             val resp = (rawCmd and 0x8000) != 0
             val cmd = rawCmd and 0x7FFF
-            val failed = resp && p.isNotEmpty() && p[0].toInt() != 0 && cmd != 548
-            if (!failed) {
-                lastRespAt[cmd] = now
-                pendingQuery.keys.removeAll { it.startsWith("$gen:$cmd:") }
-                if (cmd == 581 || cmd == 521) {
-                    _state.update {
-                        it.copy(
-                            qvNoResp = if (cmd == 581) false else it.qvNoResp,
-                            verNoResp = if (cmd == 521) false else it.verNoResp
-                        )
-                    }
-                }
+
+            // 条目 10：先走入站门禁，未通过校验的坏帧/截断帧/握手前非法帧直接丢弃，不刷新心跳、不清待答、不落盘
+            val verdict = GaiaInboundGate.validate(ver, vendor, rawCmd, p, st.handshakeOk)
+            if (verdict is GaiaInboundGate.Verdict.Reject) {
+                log("丢弃入站帧（${verdict.reason}），不刷新心跳")
+                return
             }
+
+            val failed = resp && p.isNotEmpty() && p[0].toInt() != 0 && cmd != 548
             if (logEnabled && devMode()) {
                 log("← v$ver vendor=$vendor cmd=$rawCmd${if (resp) " 响应" else " 通知"} (${describe(cmd)}) ${hex(frame)}")
             }
             if (rawCmd == 0x8509 && vendor == 27) {
+                heartbeatPolicy.onValidRx()
+                _state.update { it.copy(lastRxAt = now, linkAlive = true) }
                 sendTime()
                 return
             }
-            if (cmd == 16387) {
-                _state.update { it.copy(lastEvent = "事件码 ${u(p, 0)}") }
+            if (cmd == 16387 && vendor == 27) {
+                heartbeatPolicy.onValidRx()
+                _state.update { it.copy(lastRxAt = now, linkAlive = true, lastEvent = "事件码 ${u(p, 0)}") }
                 send(27, 16387 or 0x8000, byteArrayOf(0))
                 shouldNotifyWidget = true
             } else if (vendor == 10 && cmd == 768) {
                 val gaiaVer = u(p, 1)
                 if (u(p, 0) != 0) {
                     val status = u(p, 0)
-                    _state.update {
-                        it.copy(
-                            gaiaVer = gaiaVer,
-                            handshakeOk = false,
-                            linkAlive = false,
-                            statusText = "握手状态异常 $status"
-                        )
+                    // 握手失败走版本降级路径（例如 v4 -> v3）
+                    when (val step = versionNegotiator.onHandshakeFailure("状态字 $status")) {
+                        is GaiaVersionNegotiator.DowngradeResult.TryVersion -> {
+                            log(step.reason)
+                            send(10, 768, ByteArray(0))
+                            scheduleHandshakeTimeout(gen, step.ver)
+                        }
+                        is GaiaVersionNegotiator.DowngradeResult.Failed -> {
+                            handshakeTimeoutJob?.cancel()
+                            _state.update {
+                                it.copy(
+                                    gaiaVer = gaiaVer,
+                                    handshakeOk = false,
+                                    linkAlive = false,
+                                    statusText = "握手状态异常 $status"
+                                )
+                            }
+                            log("${step.reason}，按链路断开处理")
+                            shouldNotifyWidget = true
+                            deadReason = "握手状态异常 $status"
+                        }
                     }
-                    log("握手状态异常 $status，按链路断开处理")
-                    shouldNotifyWidget = true
-                    deadReason = "握手状态异常 $status"
                 } else {
+                    handshakeTimeoutJob?.cancel()
+                    versionNegotiator.onHandshakeSuccess(targetMac, ver, framePolicy())
+                    heartbeatPolicy.onValidRx()
+                    lastRespAt[cmd] = now
+                    pendingQuery.keys.removeAll { it.startsWith("$gen:$cmd:") }
                     firstHandshake = !st.handshakeOk
                     _state.update {
                         it.copy(
@@ -1511,15 +1626,30 @@ class GaiaClient private constructor(context: Context) {
                     shouldNotifyWidget = true
                 }
             } else if (vendor == 27) {
-                if (!st.handshakeOk && cmd != 548) {
-                    log("握手未完成，忽略 vendor=27 cmd=$cmd")
-                } else if (failed) {
+                if (failed) {
                     pendingQuery.keys.removeAll { it.startsWith("$gen:$cmd:") }
-                    log("  状态字=${p[0].toInt() and 0xFF}（失败，不解析覆盖状态）")
+                    val status = p[0].toInt() and 0xFF
+                    log("  状态字=$status（失败，不解析覆盖状态、不刷新健康心跳）")
+                    if (cmd in 514..519 && versionNegotiator.onVendor27V4Rejected(targetMac)) {
+                        log("协议版本协商：cmd=$cmd v4 返回异常状态 $status，按 MAC 降级为统一 v3 并重查")
+                        sendForce(cmd)
+                    }
                     val mappedCmd = if (cmd == 305 && (u(p, 1) == 5 || u(p, 1) == 6)) 3050 + u(p, 1) else cmd
-                    respEvent = GaiaResponse(mappedCmd, resp, p[0].toInt() and 0xFF, gen, now)
+                    respEvent = GaiaResponse(mappedCmd, resp, status, gen, now)
                     shouldNotifyWidget = true
                 } else {
+                    heartbeatPolicy.onValidRx()
+                    _state.update { it.copy(lastRxAt = now, linkAlive = true) }
+                    lastRespAt[cmd] = now
+                    pendingQuery.keys.removeAll { it.startsWith("$gen:$cmd:") }
+                    if (cmd == 581 || cmd == 521) {
+                        _state.update {
+                            it.copy(
+                                qvNoResp = if (cmd == 581) false else it.qvNoResp,
+                                verNoResp = if (cmd == 521) false else it.verNoResp
+                            )
+                        }
+                    }
                     applyVendor27FrameLocked(cmd, p, now)
                     val mappedCmd = if (cmd == 305 && (u(p, 1) == 5 || u(p, 1) == 6)) 3050 + u(p, 1) else cmd
                     respEvent = GaiaResponse(mappedCmd, resp, if (p.isNotEmpty()) p[0].toInt() and 0xFF else -1, gen, now)
