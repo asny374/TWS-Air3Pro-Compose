@@ -1,0 +1,1524 @@
+package com.asny374.twsair3pro.bluetooth
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.SharedPreferences
+import android.os.Build
+import android.os.PowerManager
+import com.asny374.twsair3pro.data.HabitTracker
+import com.asny374.twsair3pro.data.RefreshCfg
+import com.asny374.twsair3pro.data.UsageTracker
+import com.asny374.twsair3pro.widget.TwsWidget
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.regex.Pattern
+
+/**
+ * GAIA 帧客户端（Kotlin + 协程 + StateFlow 重写版）。
+ * 帧格式: FF ver flags len vendorBE cmdBE payload；flags 恒 0，不带校验。
+ */
+@SuppressLint("MissingPermission")
+class GaiaClient private constructor(context: Context) {
+
+    companion object {
+        val UUID_GAIA: UUID = UUID.fromString("00000837-D102-11E1-9B23-00025B00A5A5")
+
+        private val QUERY_CMDS = setOf(
+            514, 515, 516, 517, 519, 521, 523, 525, 533, 539,
+            541, 544, 560, 561, 581, 585, 588, 593, 594, 595, 608, 630
+        )
+
+        private val HEXC = "0123456789ABCDEF".toCharArray()
+        private val FW_PATTERN = Pattern.compile("\"V\"\\s*:\\s*\"([0-9]+(?:\\.[0-9]+)+)")
+
+        @Volatile
+        private var instance: GaiaClient? = null
+
+        fun get(c: Context): GaiaClient =
+            instance ?: synchronized(this) {
+                instance ?: GaiaClient(c.applicationContext).also { instance = it }
+            }
+
+        fun peek(): GaiaClient? = instance
+
+        fun hex(b: ByteArray): String {
+            if (b.isEmpty()) return ""
+            val out = CharArray(b.size * 3 - 1)
+            for (i in b.indices) {
+                val v = b[i].toInt() and 0xFF
+                val o = i * 3
+                out[o] = HEXC[v ushr 4]
+                out[o + 1] = HEXC[v and 15]
+                if (o + 2 < out.size) out[o + 2] = ' '
+            }
+            return String(out)
+        }
+
+        fun macStr(p: ByteArray, off: Int): String {
+            if (off + 6 > p.size) return "?"
+            return (0 until 6).joinToString(":") { i ->
+                String.format(Locale.US, "%02X", p[off + i].toInt() and 0xFF)
+            }
+        }
+
+        fun macBytes(mac: String?): ByteArray? {
+            if (mac == null) return null
+            val parts = mac.split(":")
+            if (parts.size != 6) return null
+            val b = ByteArray(6)
+            for (i in 0 until 6) {
+                if (parts[i].length != 2) return null
+                b[i] = parts[i].toIntOrNull(16)?.toByte() ?: return null
+            }
+            return b
+        }
+
+        fun describe(cmd: Int): String = when (cmd) {
+            768 -> "握手"
+            514 -> "双击手势"
+            258 -> "设双击"
+            515 -> "入耳开关"
+            259 -> "设入耳开关"
+            516 -> "麦克风模式"
+            517 -> "AOV"
+            519 -> "电量"
+            521 -> "版本旧"
+            630 -> "版本新"
+            523 -> "自动播放"
+            525 -> "佩戴状态"
+            533 -> "SN"
+            539 -> "项目/平台"
+            541 -> "能力表"
+            544 -> "查找状态"
+            288 -> "查找响铃"
+            548 -> "使用数据"
+            560 -> "降噪模式"
+            304 -> "设降噪"
+            561 -> "长按/三击"
+            305 -> "设长按/三击"
+            581 -> "快捷语音"
+            585 -> "双连设备表"
+            330 -> "双连切换"
+            587 -> "双连结果"
+            588 -> "双连开关"
+            332 -> "设双连开关"
+            333 -> "删双连设备"
+            593 -> "低延迟"
+            594 -> "听力保护"
+            595 -> "听力提示音"
+            608 -> "本机MAC"
+            629 -> "耳机事件629"
+            325 -> "设快捷语音"
+            1289 -> "时间同步"
+            16387 -> "事件通知"
+            else -> "cmd$cmd"
+        }
+    }
+
+    private val ctx: Context = context.applicationContext
+    private val prefs: SharedPreferences = ctx.getSharedPreferences("tws", Context.MODE_PRIVATE)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _state = MutableStateFlow(loadInitialState())
+    val state: StateFlow<GaiaState> = _state.asStateFlow()
+    val st: GaiaState get() = _state.value
+
+    private val _responses = MutableSharedFlow<GaiaResponse>(extraBufferCapacity = 64)
+    val responses: SharedFlow<GaiaResponse> = _responses.asSharedFlow()
+
+    private val _logEvents = MutableSharedFlow<String>(extraBufferCapacity = 128)
+    val logEvents: SharedFlow<String> = _logEvents.asSharedFlow()
+
+    @Volatile private var socket: BluetoothSocket? = null
+    @Volatile private var connectingSocket: BluetoothSocket? = null
+    @Volatile private var out: OutputStream? = null
+    @Volatile private var running = false
+
+    private val logLines = ArrayDeque<String>()
+    private val logFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    @Volatile private var logEnabled: Boolean = prefs.getBoolean("logEnabled", false)
+
+    private var lastDevice: BluetoothDevice? = null
+    private val pendingQuery = ConcurrentHashMap<String, Long>()
+    private val lastRespAt = ConcurrentHashMap<Int, Long>()
+    @Volatile private var manualDisconnect = false
+    private val reconnectGen = AtomicInteger(0)
+
+    private data class OutFrame(
+        val gen: Int,
+        val out: OutputStream,
+        val frame: ByteArray,
+        val vendor: Int,
+        val cmd: Int,
+        val ver: Int
+    )
+
+    private val writeQueue = LinkedBlockingQueue<OutFrame>(64)
+    @Volatile private var writerThread: Thread? = null
+    @Volatile private var writeInProgressSince = 0L
+    @Volatile private var connectTimeoutGen = -1
+
+    @Volatile private var lastBudgetResetAt = 0L
+    @Volatile private var budgetExhaustedAt = prefs.getLong("budgetExhaustedAt", 0L)
+    private val reconnectHistory = ArrayDeque<Long>()
+
+    @Volatile private var appForeground = true
+    @Volatile private var lastAclAt = 0L
+    private var lastAclEventKey = ""
+    private var lastAclEventAt = 0L
+    @Volatile private var lastAclConnectAt = 0L
+    @Volatile private var lastPreconnectAt = 0L
+    @Volatile private var targetMac = ""
+    @Volatile private var aclConnected = false
+    @Volatile private var lastConfirmedNoiseMode = -1 // 独立记录已确认档位，避免乐观更新导致 Habit 漏记
+
+    private var batPollJob: Job? = null
+    private var heartbeatJob: Job? = null
+
+    init {
+        try {
+            val f = IntentFilter().apply {
+                addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+                addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+                addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+                addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            }
+            val recv = object : BroadcastReceiver() {
+                override fun onReceive(c: Context, i: Intent) = handleAclIntent(i)
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                ctx.registerReceiver(recv, f, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                ctx.registerReceiver(recv, f)
+            }
+        } catch (e: Exception) {
+            log("GaiaClient ACL 接收器注册失败: $e")
+        }
+    }
+
+    private fun loadInitialState(): GaiaState {
+        val batL = prefs.getInt("cacheBatL", -1)
+        val batR = prefs.getInt("cacheBatR", -1)
+        return GaiaState(
+            reconnectAttempt = prefs.getInt("reconnectAttempt", 0).coerceIn(0, 5),
+            batL = batL,
+            batR = batR,
+            batCase = prefs.getInt("cacheBatCase", -1),
+            batCaseAt = prefs.getLong("cacheBatCaseAt", 0L),
+            batCaseLive = false,
+            cachedBat = batL >= 0 || batR >= 0,
+            noiseMode = prefs.getInt("cacheNoiseMode", -1),
+            ancLevel = prefs.getInt("cacheAncLevel", -1),
+            fw521 = prefs.getString("cacheFw521", "").orEmpty(),
+            fwVerStr = prefs.getString("cacheFwVer", "").orEmpty(),
+            deviceName = prefs.getString("cacheDevName", "").orEmpty()
+        )
+    }
+
+    fun gen(): Int = reconnectGen.get()
+    fun usable(): Boolean = st.usable
+    fun logEnabled(): Boolean = logEnabled
+    fun setLogEnabled(b: Boolean) {
+        logEnabled = b
+        prefs.edit().putBoolean("logEnabled", b).apply()
+    }
+
+    fun framePolicy(): Int = prefs.getInt("framePolicy", 0)
+    fun setFramePolicy(p: Int) = prefs.edit().putInt("framePolicy", p).apply()
+    fun fgService(): Boolean = prefs.getBoolean("fgService", true)
+    fun setFgService(b: Boolean) = prefs.edit().putBoolean("fgService", b).apply()
+    fun lastMac(): String = prefs.getString("lastMac", "").orEmpty()
+    fun devMode(): Boolean = prefs.getBoolean("devMode", false)
+
+    fun setDevMode(b: Boolean) {
+        prefs.edit().putBoolean("devMode", b).apply()
+        if (!b) clearLog()
+    }
+
+    fun isManualDisconnect(): Boolean =
+        manualDisconnect || prefs.getBoolean("manualDisconnect", false)
+
+    private fun setManualDisconnect(b: Boolean) {
+        manualDisconnect = b
+        prefs.edit().putBoolean("manualDisconnect", b).commit()
+    }
+
+    fun markFgFailed() {
+        _state.update { it.copy(fgFailed = true) }
+        notifyWidget()
+    }
+
+    fun clearFgFailed() {
+        if (st.fgFailed) _state.update { it.copy(fgFailed = false) }
+    }
+
+    /** 乐观更新降噪（不修改 lastConfirmedNoiseMode，确保回包仍能触发 Habit 记录）。 */
+    fun setOptimisticNoise(mode: Int, level: Int) {
+        _state.update { it.copy(noiseMode = mode, ancLevel = level) }
+        notifyWidget()
+    }
+
+    fun restoreNoise(mode: Int, level: Int) {
+        _state.update { it.copy(noiseMode = mode, ancLevel = level) }
+        notifyWidget()
+    }
+
+    private fun notifyWidget() {
+        TwsWidget.refreshThrottled(ctx)
+    }
+
+    fun log(s: String) {
+        if (!logEnabled || !devMode()) return
+        val line: String
+        synchronized(logLines) {
+            line = "${logFmt.format(Date())} $s"
+            logLines.addLast(line)
+            while (logLines.size > 800) logLines.pollFirst()
+        }
+        _logEvents.tryEmit(line)
+    }
+
+    fun logText(): String = synchronized(logLines) {
+        logLines.joinToString("\n") + if (logLines.isEmpty()) "" else "\n"
+    }
+
+    fun clearLog() {
+        synchronized(logLines) { logLines.clear() }
+    }
+
+    private fun persistBudgetLocked() {
+        prefs.edit()
+            .putInt("reconnectAttempt", st.reconnectAttempt)
+            .putLong("budgetExhaustedAt", budgetExhaustedAt)
+            .apply()
+    }
+
+    private fun resetBudgetLocked(why: String, byUser: Boolean): Boolean {
+        val now = System.currentTimeMillis()
+        if (!byUser && st.reconnectAttempt > 0 && now - lastBudgetResetAt < 600_000L) {
+            log("重连预算重置被限频（$why，距上次重置不足10分钟）")
+            return false
+        }
+        _state.update { it.copy(reconnectAttempt = 0) }
+        budgetExhaustedAt = 0L
+        lastBudgetResetAt = now
+        persistBudgetLocked()
+        return true
+    }
+
+    private fun reconnectRateOkLocked(): Boolean {
+        val now = System.currentTimeMillis()
+        while (reconnectHistory.isNotEmpty() && now - reconnectHistory.peekFirst()!! > 3_600_000L) {
+            reconnectHistory.pollFirst()
+        }
+        return reconnectHistory.size < 20
+    }
+
+    fun ensureForegroundService(why: String): Boolean {
+        if (!fgService() || isManualDisconnect()) return false
+        return try {
+            ctx.startForegroundService(Intent(ctx, ConnService::class.java))
+            true
+        } catch (e: Exception) {
+            log("前台服务启动被系统拒绝（$why）: ${e.javaClass.simpleName}")
+            false
+        }
+    }
+
+    fun stopForegroundService() {
+        try {
+            ctx.stopService(Intent(ctx, ConnService::class.java))
+        } catch (_: Exception) {
+        }
+    }
+
+    fun restoreAfterProcessRestart(why: String): Boolean {
+        if (isManualDisconnect() || st.connected || st.connecting || st.reconnecting) return false
+        val mac = lastMac()
+        if (mac.isEmpty()) return false
+        synchronized(this) {
+            if (st.reconnectAttempt >= 5 && System.currentTimeMillis() - budgetExhaustedAt < 300_000L) {
+                log("进程恢复（$why）：重连预算耗尽冷却中，等 ACL/主人操作")
+                _state.update { it.copy(statusText = "等待耳机回来") }
+                return false
+            }
+        }
+        log("进程恢复（$why）：重建上次耳机连接")
+        val dev = lastDevice ?: try {
+            val bm = ctx.getSystemService(BluetoothManager::class.java)
+            bm?.adapter?.getRemoteDevice(mac)
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        try {
+            if (dev.bondState != BluetoothDevice.BOND_BONDED) return false
+        } catch (_: SecurityException) {
+        }
+        connect(dev, byUser = false)
+        return true
+    }
+
+    fun setForeground(fg: Boolean) {
+        val was = appForeground
+        appForeground = fg
+        if (fg && !was) onForegroundResume()
+    }
+
+    fun onForegroundResume() {
+        val dev: BluetoothDevice
+        synchronized(this) {
+            if (st.connected || st.connecting || st.reconnecting || isManualDisconnect()) return
+            dev = lastDevice ?: return
+            if (st.reconnectAttempt >= 5) {
+                if (System.currentTimeMillis() - budgetExhaustedAt < 120_000L) {
+                    log("回前台：重连预算耗尽冷却中，不自动连（点连接可立即连）")
+                    return
+                }
+                _state.update { it.copy(reconnectAttempt = 4) }
+                persistBudgetLocked()
+                log("回前台：预算冷却已满，放行一次重连")
+            }
+            if (!reconnectRateOkLocked()) {
+                log("回前台：1小时重连次数达上限，不自动连")
+                return
+            }
+        }
+        log("回前台，补排重连")
+        connect(dev, byUser = false)
+    }
+
+    private fun screenOn(): Boolean = try {
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        pm == null || pm.isInteractive
+    } catch (_: Exception) {
+        true
+    }
+
+    fun handleAclIntent(i: Intent) {
+        if (BluetoothAdapter.ACTION_STATE_CHANGED == i.action) {
+            val state = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                val wasActive: Boolean
+                synchronized(this) {
+                    wasActive = st.connected || st.connecting || st.reconnecting
+                    reconnectGen.incrementAndGet()
+                    closeSocketsLocked()
+                    aclConnected = false
+                    _state.update {
+                        it.copy(
+                            connected = false,
+                            connecting = false,
+                            reconnecting = false,
+                            handshakeOk = false,
+                            linkAlive = false,
+                            statusText = "蓝牙已关闭"
+                        )
+                    }
+                }
+                if (wasActive) UsageTracker.onDisconnect(ctx, "蓝牙已关闭")
+                stopForegroundService()
+                log("系统蓝牙已关闭，暂停连接且不消耗重连预算")
+                notifyWidget()
+            } else if (state == BluetoothAdapter.STATE_ON) {
+                synchronized(this) {
+                    if (!st.connected && !st.connecting && !st.reconnecting && st.statusText == "蓝牙已关闭") {
+                        _state.update { it.copy(statusText = "未连接") }
+                    }
+                }
+                notifyWidget()
+            }
+            return
+        }
+        val d: BluetoothDevice = if (Build.VERSION.SDK_INT >= 33) {
+            i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+        } ?: return
+        val mac = d.address
+        synchronized(this) {
+            val key = "${i.action}|$mac"
+            val nowMs = System.currentTimeMillis()
+            if (key == lastAclEventKey && nowMs - lastAclEventAt < 1500L) return
+            lastAclEventKey = key
+            lastAclEventAt = nowMs
+        }
+        if (BluetoothDevice.ACTION_BOND_STATE_CHANGED == i.action) {
+            val bs = i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1)
+            if (bs == BluetoothDevice.BOND_NONE &&
+                (mac.equals(lastMac(), true) || mac.equals(targetMac, true))
+            ) {
+                synchronized(this) {
+                    reconnectGen.incrementAndGet()
+                    closeSocketsLocked()
+                    lastDevice = null
+                    targetMac = ""
+                    aclConnected = false
+                    _state.update {
+                        it.copy(
+                            connected = false,
+                            connecting = false,
+                            reconnecting = false,
+                            handshakeOk = false,
+                            linkAlive = false,
+                            statusText = "配对已删除"
+                        )
+                    }
+                    resetBudgetLocked("配对已删除", true)
+                }
+                prefs.edit().remove("lastMac").remove("cacheMac").apply()
+                stopForegroundService()
+                log("配对已删除，清除上次耳机记录")
+                notifyWidget()
+            }
+            return
+        }
+        val want = targetMac.ifEmpty { lastMac() }
+        if (!mac.equals(want, true)) return
+        if (BluetoothDevice.ACTION_ACL_CONNECTED == i.action) {
+            aclConnected = true
+            val now = System.currentTimeMillis()
+            if (now - lastAclAt < 2000L) return
+            lastAclAt = now
+            HabitTracker.recordCase(ctx)
+            if (isManualDisconnect() || st.connected || st.connecting) return
+            if (now - lastAclConnectAt < 10_000L) {
+                log("ACL 事件限频，延迟补连")
+                deferAclConnect(d, 10_000L - (now - lastAclConnectAt))
+                return
+            }
+            if (st.reconnectAttempt >= 5) {
+                val remain = if (budgetExhaustedAt > 0L) 300_000L - (now - budgetExhaustedAt) else 0L
+                if (remain > 0L) {
+                    log("ACL 重连预算耗尽，冷却后补连")
+                    deferAclConnect(d, remain)
+                    return
+                }
+                synchronized(this) {
+                    _state.update { it.copy(reconnectAttempt = 4) }
+                    persistBudgetLocked()
+                }
+            }
+            synchronized(this) {
+                if (!reconnectRateOkLocked()) {
+                    log("ACL：1小时重连次数达上限，延迟补连")
+                    deferAclConnect(d, 300_000L)
+                    return
+                }
+            }
+            lastAclConnectAt = now
+            ensureForegroundService("后台ACL连接")
+            log("ACL 已连接，耳机回来，发起连接（attempt=${st.reconnectAttempt}）")
+            connect(d, byUser = false)
+        } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED == i.action) {
+            aclConnected = false
+            log("ACL 已断开（入盒/离开）")
+            if (isManualDisconnect()) {
+                notifyWidget()
+                return
+            }
+            if (st.connected || st.connecting) {
+                onLinkDead("ACL 已断开", reconnectGen.get())
+                return
+            }
+            synchronized(this) {
+                reconnectGen.incrementAndGet()
+                closeSocketsLocked()
+                _state.update {
+                    it.copy(
+                        reconnecting = false,
+                        connecting = false,
+                        linkAlive = false,
+                        statusText = "等待耳机回来"
+                    )
+                }
+            }
+            notifyWidget()
+        }
+    }
+
+    fun preconnectIfPeak() {
+        val dev = lastDevice ?: return
+        if (!HabitTracker.isPeakOrNext(ctx) || !aclConnected || isManualDisconnect() ||
+            st.connected || st.connecting
+        ) return
+        val now = System.currentTimeMillis()
+        if (now - lastPreconnectAt < 600_000L) return
+        lastPreconnectAt = now
+        log("习惯预测：常用时段预连接")
+        connect(dev, byUser = false)
+    }
+
+    private fun deferAclConnect(d: BluetoothDevice, delayMs: Long) {
+        val gen = reconnectGen.get()
+        scope.launch {
+            delay(delayMs.coerceAtLeast(500L))
+            if (gen != reconnectGen.get() || !aclConnected || isManualDisconnect() ||
+                st.connected || st.connecting
+            ) return@launch
+            try {
+                if (d.bondState != BluetoothDevice.BOND_BONDED) return@launch
+            } catch (_: SecurityException) {
+            }
+            synchronized(this@GaiaClient) {
+                if (!reconnectRateOkLocked()) {
+                    log("延迟补连：1小时重连次数达上限，放弃本次")
+                    return@launch
+                }
+                if (st.reconnectAttempt >= 5) {
+                    if (System.currentTimeMillis() - budgetExhaustedAt < 300_000L) return@launch
+                    _state.update { it.copy(reconnectAttempt = 4) }
+                    persistBudgetLocked()
+                }
+            }
+            lastAclConnectAt = System.currentTimeMillis()
+            ensureForegroundService("ACL延迟补连")
+            connect(d, byUser = false)
+        }
+    }
+
+    private fun saveCache(s: GaiaState) {
+        prefs.edit()
+            .putInt("cacheBatL", s.batL)
+            .putInt("cacheBatR", s.batR)
+            .putInt("cacheBatCase", if (s.batCaseLive) s.batCase else prefs.getInt("cacheBatCase", -1))
+            .putLong("cacheBatCaseAt", if (s.batCaseLive) s.batCaseAt else prefs.getLong("cacheBatCaseAt", 0L))
+            .putInt("cacheNoiseMode", s.noiseMode)
+            .putInt("cacheAncLevel", s.ancLevel)
+            .putString("cacheFw521", s.fw521)
+            .putString("cacheFwVer", s.fwVerStr)
+            .putString("cacheDevName", s.deviceName)
+            .apply()
+    }
+
+    fun refreshBatPoll() = startBatPoll(reconnectGen.get())
+
+    private fun startBatPoll(gen: Int) {
+        batPollJob?.cancel()
+        if (RefreshCfg.batPollSec(ctx) <= 0) return
+        batPollJob = scope.launch {
+            while (isActive && gen == reconnectGen.get() && usable() && !isManualDisconnect()) {
+                val sec = RefreshCfg.batPollSec(ctx)
+                if (sec <= 0) return@launch
+                delay(sec * 1000L)
+                if (gen != reconnectGen.get() || !usable()) return@launch
+                send(27, 519, ByteArray(0))
+            }
+        }
+    }
+
+    private fun startHeartbeat(gen: Int) {
+        heartbeatJob?.cancel()
+        heartbeatJob = scope.launch {
+            while (isActive && gen == reconnectGen.get() && usable() && !isManualDisconnect()) {
+                delay(5000L)
+                if (gen != reconnectGen.get() || !usable()) return@launch
+                val now = System.currentTimeMillis()
+                val idle = now - st.lastRxAt
+                if (writeInProgressSince > 0L && now - writeInProgressSince > 10_000L) {
+                    log("发送阻塞超过10s，判定链路卡死")
+                    onLinkDead("发送阻塞超时", gen)
+                    return@launch
+                }
+                if (idle > 60_000L) {
+                    _state.update { it.copy(linkAlive = false) }
+                    log("心跳超时：${idle / 1000}s 无收包且探活无响应，判定假连接")
+                    onLinkDead("心跳超时，耳机无响应", gen)
+                    return@launch
+                }
+                if (idle > 30_000L && now - st.lastProbeAt > 20_000L) {
+                    _state.update { it.copy(lastProbeAt = now, linkAlive = false) }
+                    log("心跳探活：${idle / 1000}s 无收包，发519探活")
+                    send(27, 519, ByteArray(0))
+                } else if (idle <= 30_000L && !st.linkAlive) {
+                    _state.update { it.copy(linkAlive = true) }
+                }
+            }
+        }
+    }
+
+    private fun versionFor(cmd: Int): Int {
+        if (cmd == 768) return 4
+        if (framePolicy() == 0 && cmd in 514..519) return 4
+        return 3
+    }
+
+    fun connect(dev: BluetoothDevice, byUser: Boolean = true) {
+        val gen: Int
+        val switchedDevice: Boolean
+        synchronized(this) {
+            if (byUser) setManualDisconnect(false) else if (isManualDisconnect()) return
+            if ((st.connected || st.connecting) && dev.address.equals(st.deviceMac, true)) return
+            switchedDevice = !dev.address.equals(prefs.getString("cacheMac", ""), true)
+            if (byUser) resetBudgetLocked("主人点连接", true)
+            gen = reconnectGen.incrementAndGet()
+            closeSocketsLocked()
+            lastDevice = dev
+            targetMac = dev.address
+            lastConfirmedNoiseMode = -1
+            val devName = try {
+                dev.name.orEmpty()
+            } catch (_: SecurityException) {
+                ""
+            }
+            _state.update { cur ->
+                val base = if (switchedDevice) GaiaState(reconnectAttempt = cur.reconnectAttempt) else cur
+                base.copy(
+                    batCaseLive = false,
+                    chargeBits = 0,
+                    linkAlive = false,
+                    connecting = true,
+                    connected = false,
+                    handshakeOk = false,
+                    statusText = if (cur.reconnecting) "重连中…" else "连接中…",
+                    deviceName = devName.ifEmpty { base.deviceName },
+                    deviceMac = dev.address
+                )
+            }
+        }
+        if (switchedDevice) UsageTracker.onDisconnect(ctx, "切换设备")
+        notifyWidget()
+        ensureForegroundService(if (byUser) "主人点连接" else "自动/ACL连接")
+
+        Thread({
+            var s: BluetoothSocket? = null
+            try {
+                val t0 = System.currentTimeMillis()
+                s = dev.createRfcommSocketToServiceRecord(UUID_GAIA)
+                synchronized(this) {
+                    if (gen != reconnectGen.get()) {
+                        closeQuiet(s)
+                        return@Thread
+                    }
+                    connectingSocket = s
+                }
+                val fs0 = s
+                scope.launch {
+                    delay(12_000L)
+                    var kill = false
+                    synchronized(this@GaiaClient) {
+                        if (gen == reconnectGen.get() && st.connecting &&
+                            connectingSocket === fs0 && !st.handshakeOk
+                        ) {
+                            connectTimeoutGen = gen
+                            kill = true
+                        }
+                    }
+                    if (kill) {
+                        log("RFCOMM 连接超时12s，看门狗关闭套接字自恢复")
+                        closeQuiet(fs0)
+                    }
+                }
+                s.connect()
+                var cancelled = false
+                var timedOut = false
+                synchronized(this) {
+                    when {
+                        gen != reconnectGen.get() || isManualDisconnect() -> cancelled = true
+                        gen == connectTimeoutGen -> {
+                            timedOut = true
+                            _state.update { it.copy(connecting = false) }
+                            if (connectingSocket === s) connectingSocket = null
+                        }
+                        else -> {
+                            socket = s
+                            connectingSocket = null
+                            out = s.outputStream
+                            running = true
+                            _state.update {
+                                it.copy(
+                                    connected = false,
+                                    connecting = true,
+                                    reconnecting = false,
+                                    statusText = "已连接，握手中…",
+                                    lastRxAt = System.currentTimeMillis()
+                                )
+                            }
+                        }
+                    }
+                }
+                if (cancelled) {
+                    closeQuiet(s)
+                    log("连接已被取消（手动断开或新连接），关闭刚连上的套接字")
+                    return@Thread
+                }
+                if (timedOut) {
+                    closeQuiet(s)
+                    log("连接在看门狗判超时后才返回，按超时处理")
+                    scheduleReconnectOrFail("连接超时，可点连接重连", gen)
+                    return@Thread
+                }
+                log("RFCOMM 已连上 ${st.deviceMac}，耗时 ${System.currentTimeMillis() - t0}ms，等待握手")
+                notifyWidget()
+                val fs = s
+                Thread({ readLoop(gen, fs) }, "gaia-reader").start()
+                scope.launch {
+                    delay(5000L)
+                    if (gen == reconnectGen.get() && st.connecting && !st.handshakeOk) {
+                        onLinkDead("握手超时", gen)
+                    }
+                }
+                val batchMs = RefreshCfg.batchMs(ctx)
+                val batch = if (devMode()) {
+                    intArrayOf(514, 515, 516, 517, 519, 521, 630, 525, 560)
+                } else {
+                    intArrayOf(514, 515, 516, 517, 519, 521, 525, 560)
+                }
+                send(10, 768, ByteArray(0))
+                for (c in batch) {
+                    if (batchMs > 0) {
+                        try {
+                            Thread.sleep(batchMs.toLong())
+                        } catch (_: Exception) {
+                        }
+                        if (gen != reconnectGen.get() || isManualDisconnect() ||
+                            (!st.connected && !st.connecting)
+                        ) break
+                    }
+                    send(27, c, ByteArray(0))
+                }
+            } catch (e: Exception) {
+                closeQuiet(s)
+                var timeout: Boolean
+                synchronized(this) {
+                    if (gen != reconnectGen.get() || isManualDisconnect()) return@Thread
+                    timeout = gen == connectTimeoutGen
+                    if (connectingSocket === s) connectingSocket = null
+                    _state.update { it.copy(connecting = false, connected = false, linkAlive = false) }
+                }
+                log(if (timeout) "连接超时（看门狗已关套接字）" else "连接失败 $e")
+                scheduleReconnectOrFail(
+                    if (timeout) "连接超时，可点连接重连" else "连接失败：${e.message}",
+                    gen
+                )
+            }
+        }, "gaia-connect").start()
+    }
+
+    fun reconnect(): Boolean {
+        if (st.connected || st.connecting) return true
+        val dev = lastDevice ?: run {
+            val mac = lastMac()
+            if (mac.isEmpty()) return false
+            try {
+                ctx.getSystemService(BluetoothManager::class.java)?.adapter?.getRemoteDevice(mac)
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return false
+        try {
+            if (dev.bondState != BluetoothDevice.BOND_BONDED) return false
+        } catch (_: SecurityException) {
+        }
+        synchronized(this) { resetBudgetLocked("主人点连接上次耳机", true) }
+        connect(dev, byUser = true)
+        return true
+    }
+
+    private fun closeQuiet(s: BluetoothSocket?) {
+        try {
+            s?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun closeSocketsLocked() {
+        running = false
+        batPollJob?.cancel()
+        heartbeatJob?.cancel()
+        closeQuiet(socket)
+        socket = null
+        closeQuiet(connectingSocket)
+        connectingSocket = null
+        out = null
+        writeQueue.clear()
+        pendingQuery.clear()
+    }
+
+    fun disconnectManual(): Boolean {
+        val was: Boolean
+        synchronized(this) {
+            was = st.connected || st.connecting || st.reconnecting
+            setManualDisconnect(true)
+            reconnectGen.incrementAndGet()
+            resetBudgetLocked("手动断开", true)
+            closeSocketsLocked()
+            _state.update {
+                it.copy(
+                    connected = false,
+                    connecting = false,
+                    reconnecting = false,
+                    handshakeOk = false,
+                    linkAlive = false,
+                    statusText = "已断开"
+                )
+            }
+        }
+        UsageTracker.onDisconnect(ctx, "手动断开")
+        stopForegroundService()
+        log("手动断开，自动重连已取消")
+        notifyWidget()
+        return was
+    }
+
+    private fun scheduleReconnectOrFail(failText: String, expectGen: Int) {
+        val gen: Int
+        val delayMs: Long
+        val attempt: Int
+        synchronized(this) {
+            if (expectGen != reconnectGen.get()) return
+            if (st.connected || st.connecting) return
+            if (isManualDisconnect() || lastDevice == null) {
+                _state.update { it.copy(reconnecting = false, statusText = failText) }
+                notifyWidget()
+                return
+            }
+            if (!aclConnected && st.disconnectReason.contains("ACL")) {
+                _state.update { it.copy(reconnecting = false, statusText = "等待耳机回来") }
+                notifyWidget()
+                return
+            }
+            val now = System.currentTimeMillis()
+            if (st.reconnectAttempt >= 5) {
+                if (budgetExhaustedAt == 0L) budgetExhaustedAt = now
+                persistBudgetLocked()
+                _state.update { it.copy(reconnecting = false, statusText = "重连次数用完，等待耳机回来") }
+                notifyWidget()
+                log("重连预算耗尽，等 ACL 事件（冷却5分钟后放行一次）")
+                return
+            }
+            if (!reconnectRateOkLocked()) {
+                budgetExhaustedAt = now
+                persistBudgetLocked()
+                _state.update { it.copy(reconnecting = false, statusText = "重连太频繁，等待耳机回来") }
+                notifyWidget()
+                log("1小时重连次数达上限，停自动重连等 ACL/主人操作")
+                return
+            }
+            val background = !appForeground || !screenOn()
+            if (background && !aclConnected) {
+                _state.update { it.copy(reconnecting = false, statusText = "等待耳机回来") }
+                notifyWidget()
+                log("后台/息屏且 ACL 不在，等 ACL 事件")
+                return
+            }
+            attempt = st.reconnectAttempt + 1
+            _state.update { it.copy(reconnectAttempt = attempt) }
+            if (attempt >= 5) budgetExhaustedAt = now
+            persistBudgetLocked()
+            reconnectHistory.addLast(now)
+            val delays = longArrayOf(5000L, 15000L, 30000L, 60000L, 120000L)
+            delayMs = if (background) maxOf(delays[attempt - 1], 60000L) else delays[attempt - 1]
+            gen = reconnectGen.get()
+            _state.update {
+                it.copy(
+                    reconnecting = true,
+                    statusText = "重连中…（${delayMs / 1000}s 后第 $attempt 次）"
+                )
+            }
+        }
+        notifyWidget()
+        scope.launch {
+            delay(delayMs)
+            val dev = synchronized(this@GaiaClient) {
+                if (isManualDisconnect() || gen != reconnectGen.get() || st.connected) return@launch
+                if ((!appForeground || !screenOn()) && !aclConnected) {
+                    _state.update { it.copy(reconnecting = false, statusText = "等待耳机回来") }
+                    notifyWidget()
+                    return@launch
+                }
+                lastDevice
+            } ?: return@launch
+            log("自动重连第 $attempt 次")
+            connect(dev, byUser = false)
+        }
+    }
+
+    private fun ensureWriter() {
+        val t = writerThread
+        if (t != null && t.isAlive) return
+        synchronized(this) {
+            val t2 = writerThread
+            if (t2 != null && t2.isAlive) return
+            writerThread = Thread({
+                while (true) {
+                    val f = try {
+                        writeQueue.take()
+                    } catch (_: InterruptedException) {
+                        continue
+                    }
+                    if (f.gen != reconnectGen.get() || f.out !== out) continue
+                    writeInProgressSince = System.currentTimeMillis()
+                    try {
+                        f.out.write(f.frame)
+                        f.out.flush()
+                    } catch (e: Exception) {
+                        writeInProgressSince = 0L
+                        log("发送失败 cmd=${f.cmd} ${e.message}")
+                        onLinkDead("发送失败：${classify(e)}", f.gen)
+                        continue
+                    }
+                    writeInProgressSince = 0L
+                    if (logEnabled && devMode()) {
+                        log("→ v${f.ver} vendor=${f.vendor} cmd=${f.cmd} (${describe(f.cmd)}) ${hex(f.frame)}")
+                    }
+                }
+            }, "gaia-writer").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun isHandshakePhaseAllowed(vendor: Int, cmd: Int): Boolean {
+        if (cmd == 768) return true
+        if (vendor == 27 && cmd in QUERY_CMDS) return true
+        return cmd == 548 || cmd == 1289 || cmd == (16387 or 0x8000)
+    }
+
+    fun sendForce(cmd: Int): Boolean = sendInternal(27, cmd, ByteArray(0), forceQuery = true)
+
+    fun send(vendor: Int, cmd: Int, payload: ByteArray): Boolean =
+        sendInternal(vendor, cmd, payload, forceQuery = false)
+
+    fun send(cmd: Int, vararg payload: Int): Boolean {
+        val p = ByteArray(payload.size)
+        for (i in payload.indices) {
+            if (payload[i] !in 0..255) {
+                log("payload 值越界拒绝发送 cmd=$cmd")
+                return false
+            }
+            p[i] = payload[i].toByte()
+        }
+        return send(27, cmd, p)
+    }
+
+    private fun sendInternal(vendor: Int, cmd: Int, payload: ByteArray, forceQuery: Boolean): Boolean {
+        if (payload.size > 255) {
+            log("payload 超过255拒绝发送 cmd=$cmd")
+            return false
+        }
+        val gen = reconnectGen.get()
+        val o = out
+        if (o == null || (!st.connected && !st.connecting)) {
+            log("未连接，丢弃 cmd=$cmd")
+            return false
+        }
+        if (!st.handshakeOk && !isHandshakePhaseAllowed(vendor, cmd)) {
+            log("握手未完成，拒绝设置命令 cmd=$cmd")
+            return false
+        }
+        var qkey: String? = null
+        val sentAt = System.currentTimeMillis()
+        if (vendor == 27 && cmd in QUERY_CMDS) {
+            qkey = "$gen:$cmd:${hex(payload)}"
+            val prev = pendingQuery[qkey]
+            if (!forceQuery && prev != null && sentAt - prev < 2000L) {
+                log("查询去重未发送 cmd=$cmd")
+                return false
+            }
+            pendingQuery[qkey] = sentAt
+        }
+        val ver = versionFor(cmd)
+        val f = ByteArrayOutputStream().apply {
+            write(0xFF)
+            write(ver)
+            write(0)
+            write(payload.size and 0xFF)
+            write((vendor shr 8) and 0xFF)
+            write(vendor and 0xFF)
+            write((cmd shr 8) and 0xFF)
+            write(cmd and 0xFF)
+            write(payload)
+        }.toByteArray()
+        ensureWriter()
+        if (!writeQueue.offer(OutFrame(gen, o, f, vendor, cmd, ver))) {
+            if (qkey != null) pendingQuery.remove(qkey)
+            log("发送队列满（写阻塞？），丢弃 cmd=$cmd")
+            return false
+        }
+        if (qkey != null) watchTimeout(cmd, sentAt, gen)
+        return true
+    }
+
+    private fun watchTimeout(cmd: Int, sentAt: Long, gen: Int) {
+        if (cmd != 581 && cmd != 630 && cmd != 521) return
+        scope.launch {
+            delay(1500L)
+            if (gen != reconnectGen.get()) return@launch
+            val r = lastRespAt[cmd]
+            if (r != null && r >= sentAt) return@launch
+            if (!st.connected && !st.connecting) return@launch
+            log("cmd=$cmd (${describe(cmd)}) 查询超时，1.5s 无回包")
+            _state.update {
+                it.copy(
+                    qvNoResp = it.qvNoResp || cmd == 581,
+                    verNoResp = it.verNoResp || cmd == 521
+                )
+            }
+            notifyWidget()
+        }
+    }
+
+    private fun classify(e: Exception): String {
+        val m = e.message.orEmpty().lowercase(Locale.US)
+        return when {
+            m.contains("socket closed") || m.contains("closed") -> "套接字被关闭（耳机断开/入盒/超距）"
+            m.contains("read return: -1") || m.contains("eof") -> "对端关闭连接（EOF）"
+            m.contains("timeout") || m.contains("timed out") -> "超时"
+            m.contains("permission") || m.contains("security") -> "权限问题"
+            else -> "${e.javaClass.simpleName}: ${e.message}"
+        }
+    }
+
+    private fun onLinkDead(reason: String, gen: Int) {
+        val newGen: Int
+        synchronized(this) {
+            if (gen != reconnectGen.get() || isManualDisconnect()) return
+            if (!st.connected && !st.connecting) return
+            newGen = reconnectGen.incrementAndGet()
+            _state.update {
+                it.copy(
+                    connected = false,
+                    handshakeOk = false,
+                    connecting = false,
+                    linkAlive = false,
+                    disconnectReason = reason
+                )
+            }
+            closeSocketsLocked()
+        }
+        UsageTracker.onDisconnect(ctx, reason)
+        log("链路断开，原因分类：$reason")
+        scheduleReconnectOrFail("连接已断开，可点连接重连", newGen)
+    }
+
+    private fun readLoop(gen: Int, sock: BluetoothSocket) {
+        try {
+            val input = sock.inputStream
+            val buf = ByteArrayOutputStream()
+            val tmp = ByteArray(1024)
+            while (running && gen == reconnectGen.get()) {
+                val n = input.read(tmp)
+                if (n < 0) {
+                    if (running && gen == reconnectGen.get()) {
+                        onLinkDead("对端关闭连接（EOF，read=-1）", gen)
+                    }
+                    break
+                }
+                buf.write(tmp, 0, n)
+                parse(buf, gen)
+            }
+        } catch (e: Exception) {
+            if (running && gen == reconnectGen.get() && !isManualDisconnect()) {
+                log("读取结束 ${e.message}")
+                onLinkDead(classify(e), gen)
+            }
+        }
+    }
+
+    private fun parse(buf: ByteArrayOutputStream, gen: Int) {
+        if (buf.size() > 16384) {
+            log("接收缓冲过大，丢弃异常数据")
+            buf.reset()
+            return
+        }
+        val d = buf.toByteArray()
+        var i = 0
+        while (true) {
+            while (i < d.size && (d[i].toInt() and 0xFF) != 0xFF) i++
+            if (d.size - i < 8) break
+            val ver = d[i + 1].toInt() and 0xFF
+            val flags = d[i + 2].toInt() and 0xFF
+            if ((ver != 3 && ver != 4) || (flags and 3.inv()) != 0) {
+                i++
+                continue
+            }
+            val len: Int
+            val hdr: Int
+            if ((flags and 2) != 0) {
+                if (d.size - i < 9) break
+                len = ((d[i + 3].toInt() and 0xFF) shl 8) or (d[i + 4].toInt() and 0xFF)
+                hdr = 9
+            } else {
+                len = d[i + 3].toInt() and 0xFF
+                hdr = 8
+            }
+            if (len > 4096) {
+                i++
+                continue
+            }
+            val total = hdr + len + if ((flags and 1) != 0) 1 else 0
+            if (d.size - i < total) break
+            val off = i + (hdr - 4)
+            val vendor = ((d[off].toInt() and 0xFF) shl 8) or (d[off + 1].toInt() and 0xFF)
+            val cmd = ((d[off + 2].toInt() and 0xFF) shl 8) or (d[off + 3].toInt() and 0xFF)
+            val payload = d.copyOfRange(i + hdr, i + hdr + len)
+            val frame = d.copyOfRange(i, i + total)
+            i += total
+            if (gen != reconnectGen.get()) return
+            if (vendor != 10 && vendor != 27) continue
+            try {
+                handle(gen, ver, vendor, cmd, payload, frame)
+            } catch (e: Exception) {
+                log("帧处理异常已隔离 cmd=$cmd $e")
+            }
+        }
+        buf.reset()
+        if (i < d.size) buf.write(d, i, d.size - i)
+    }
+
+    private fun u(p: ByteArray, idx: Int): Int = if (idx < p.size) p[idx].toInt() and 0xFF else -1
+    private fun bin(p: ByteArray, idx: Int): Int = u(p, idx).let { if (it == 0 || it == 1) it else -1 }
+    private fun range(p: ByteArray, idx: Int, max: Int): Int = u(p, idx).let { if (it in 0..max) it else -1 }
+
+    private fun handle(gen: Int, ver: Int, vendor: Int, rawCmd: Int, p: ByteArray, frame: ByteArray) {
+        var deadReason: String? = null
+        var shouldNotifyWidget = false
+        var respEvent: GaiaResponse? = null
+        var firstHandshake = false
+
+        synchronized(this) {
+            if (gen != reconnectGen.get()) return
+            val now = System.currentTimeMillis()
+            _state.update { it.copy(lastRxAt = now) }
+
+            val resp = (rawCmd and 0x8000) != 0
+            val cmd = rawCmd and 0x7FFF
+            val failed = resp && p.isNotEmpty() && p[0].toInt() != 0 && cmd != 548
+            if (!failed) {
+                lastRespAt[cmd] = now
+                pendingQuery.keys.removeAll { it.startsWith("$gen:$cmd:") }
+                if (cmd == 581 || cmd == 521) {
+                    _state.update {
+                        it.copy(
+                            qvNoResp = if (cmd == 581) false else it.qvNoResp,
+                            verNoResp = if (cmd == 521) false else it.verNoResp
+                        )
+                    }
+                }
+            }
+            if (logEnabled && devMode()) {
+                log("← v$ver vendor=$vendor cmd=$rawCmd${if (resp) " 响应" else " 通知"} (${describe(cmd)}) ${hex(frame)}")
+            }
+            if (rawCmd == 0x8509 && vendor == 27) {
+                sendTime()
+                return
+            }
+            if (cmd == 16387) {
+                _state.update { it.copy(lastEvent = "事件码 ${u(p, 0)}") }
+                send(27, 16387 or 0x8000, byteArrayOf(0))
+                shouldNotifyWidget = true
+            } else if (vendor == 10 && cmd == 768) {
+                val gaiaVer = u(p, 1)
+                if (u(p, 0) != 0) {
+                    val status = u(p, 0)
+                    _state.update {
+                        it.copy(
+                            gaiaVer = gaiaVer,
+                            handshakeOk = false,
+                            linkAlive = false,
+                            statusText = "握手状态异常 $status"
+                        )
+                    }
+                    log("握手状态异常 $status，按链路断开处理")
+                    shouldNotifyWidget = true
+                    deadReason = "握手状态异常 $status"
+                } else {
+                    firstHandshake = !st.handshakeOk
+                    _state.update {
+                        it.copy(
+                            gaiaVer = gaiaVer,
+                            handshakeOk = true,
+                            handshakeAt = now,
+                            connected = true,
+                            connecting = false,
+                            reconnecting = false,
+                            linkAlive = true,
+                            lastRxAt = now,
+                            statusText = "已连接"
+                        )
+                    }
+                    if (firstHandshake) {
+                        if (targetMac.isNotEmpty()) {
+                            prefs.edit().putString("lastMac", targetMac).putString("cacheMac", targetMac).apply()
+                        }
+                        HabitTracker.recordConn(ctx)
+                        UsageTracker.onConnect(ctx)
+                        startBatPoll(gen)
+                        startHeartbeat(gen)
+                        scope.launch {
+                            delay(300_000L)
+                            synchronized(this@GaiaClient) {
+                                if (gen == reconnectGen.get() && usable()) {
+                                    resetBudgetLocked("稳定连接5分钟", false)
+                                }
+                            }
+                        }
+                    }
+                    shouldNotifyWidget = true
+                }
+            } else if (vendor == 27) {
+                if (failed) {
+                    pendingQuery.keys.removeAll { it.startsWith("$gen:$cmd:") }
+                    log("  状态字=${p[0].toInt() and 0xFF}（失败，不解析覆盖状态）")
+                    val mappedCmd = if (cmd == 305 && (u(p, 1) == 5 || u(p, 1) == 6)) 3050 + u(p, 1) else cmd
+                    respEvent = GaiaResponse(mappedCmd, resp, p[0].toInt() and 0xFF, gen)
+                    shouldNotifyWidget = true
+                } else {
+                    applyVendor27FrameLocked(cmd, p, now)
+                    val mappedCmd = if (cmd == 305 && (u(p, 1) == 5 || u(p, 1) == 6)) 3050 + u(p, 1) else cmd
+                    respEvent = GaiaResponse(mappedCmd, resp, if (p.isNotEmpty()) p[0].toInt() and 0xFF else -1, gen)
+                    shouldNotifyWidget = true
+                }
+            }
+        }
+
+        // 所有外部回调/小部件 IPC/FGS 均在释放锁后执行，避免阻塞蓝牙读线程
+        if (firstHandshake) ensureForegroundService("握手完成")
+        if (respEvent != null) _responses.tryEmit(respEvent!!)
+        if (shouldNotifyWidget) notifyWidget()
+        if (deadReason != null) onLinkDead(deadReason!!, gen)
+    }
+
+    private fun applyVendor27FrameLocked(cmd: Int, p: ByteArray, now: Long) {
+        when (cmd) {
+            519 -> if (p.size >= 4) {
+                val l = u(p, 1)
+                val r = u(p, 2)
+                val c = u(p, 3)
+                val bits = u(p, 4).coerceAtLeast(0)
+                val next = _state.value.let { cur ->
+                    cur.copy(
+                        batL = if (l <= 100) l else -1,
+                        batR = if (r <= 100) r else -1,
+                        batCase = if (c <= 100) c else cur.batCase,
+                        batCaseLive = c <= 100,
+                        batCaseAt = if (c <= 100) now else cur.batCaseAt,
+                        chargeBits = bits,
+                        cachedBat = if (l <= 100 || r <= 100) false else cur.cachedBat
+                    )
+                }
+                _state.value = next
+                saveCache(next)
+                UsageTracker.onBattery(
+                    ctx, next.batL, next.batR, next.batCase,
+                    next.batCaseLive, next.chargeBits, next.noiseMode
+                )
+            }
+            525 -> if (p.size >= 2) {
+                val w = u(p, 1)
+                if (w != st.wearRaw) {
+                    _state.update { it.copy(wearRaw = w) }
+                    send(27, 519, ByteArray(0))
+                }
+            }
+            521, 630 -> parseVersionLocked(cmd, p)
+            539 -> parseProjectLocked(p)
+            533 -> if (p.size >= 19) {
+                val sn = String(p, 1, 18, StandardCharsets.US_ASCII).trim()
+                _state.update { it.copy(sn = sn) }
+            }
+            541 -> {
+                val sb = StringBuilder()
+                var idx = 1
+                while (idx + 1 < p.size) {
+                    sb.append(u(p, idx)).append('=').append(u(p, idx + 1)).append(' ')
+                    idx += 2
+                }
+                _state.update { it.copy(caps = sb.toString().trim()) }
+            }
+            560, 304 -> if (p.size >= 4) {
+                val newMode = range(p, 1, 2)
+                val newLevel = range(p, 2, 4)
+                val newSub = u(p, 3)
+                val prevConfirmed = lastConfirmedNoiseMode
+                val next = _state.value.copy(
+                    noiseMode = newMode,
+                    ancLevel = newLevel,
+                    transSub = newSub,
+                    ancConfirmedAt = now
+                )
+                _state.value = next
+                if (newMode >= 0 && newMode != prevConfirmed) {
+                    lastConfirmedNoiseMode = newMode
+                    HabitTracker.recordAnc(ctx, newMode)
+                    UsageTracker.onAnc(ctx, newMode)
+                }
+                saveCache(next)
+            }
+            629 -> if (p.size >= 2) {
+                _state.update { it.copy(earEvent629 = u(p, 1)) }
+                send(27, 519, ByteArray(0))
+            }
+            514, 258 -> if (p.size >= 3) {
+                _state.update { it.copy(doubleL = u(p, 1), doubleR = u(p, 2)) }
+            }
+            561, 305 -> if (p.size >= 4) {
+                when (u(p, 1)) {
+                    5 -> _state.update { it.copy(longL = u(p, 2), longR = u(p, 3)) }
+                    6 -> _state.update { it.copy(tripleL = u(p, 2), tripleR = u(p, 3)) }
+                }
+            }
+            515, 259 -> if (p.size >= 2) _state.update { it.copy(wearMonitor = bin(p, 1)) }
+            523, 267 -> if (p.size >= 2) _state.update { it.copy(autoPlay = bin(p, 1)) }
+            593, 337 -> if (p.size >= 2) _state.update { it.copy(lowLatency = bin(p, 1)) }
+            594, 338 -> if (p.size >= 2) _state.update { it.copy(hearing = bin(p, 1)) }
+            595, 339 -> if (p.size >= 2) _state.update { it.copy(hearingTone = bin(p, 1)) }
+            581, 325 -> _state.update { it.copy(quickVoice = u(p, 1)) }
+            516, 260 -> if (p.size >= 2) _state.update { it.copy(micMode = range(p, 1, 2)) }
+            517, 261 -> if (p.size >= 2) _state.update { it.copy(aov = bin(p, 1)) }
+            544, 288 -> if (p.size >= 2) _state.update { it.copy(findState = range(p, 1, 5)) }
+            588 -> if (p.size >= 2) _state.update { it.copy(dualSwitch = bin(p, 1)) }
+            332 -> if (p.size >= 8) _state.update { it.copy(dualSwitch = bin(p, 7)) }
+            585 -> parseDualLocked(p)
+            587 -> {
+                val mac = macStr(p, 1)
+                val ok = u(p, 7)
+                _state.update {
+                    it.copy(lastEvent = "双连接结果 $mac ${if (ok == 1) "成功" else "失败/状态$ok"}")
+                }
+                send(27, 585, ByteArray(0))
+            }
+            608 -> {
+                val plausible = p.size >= 7 && !(p[1].toInt() == 0 && p[2].toInt() == 0 && p[3].toInt() == 0)
+                _state.update { it.copy(localMac = if (plausible) macStr(p, 1) else "") }
+                if (!plausible) log("  本机MAC 回包不完整（前段全零），视为未获取")
+            }
+            548 -> {
+                try {
+                    if (p.size > 3) {
+                        val declared = (u(p, 1) shl 8) or u(p, 2)
+                        val avail = p.size - 3
+                        val len = minOf(declared, avail)
+                        val json = String(p, 3, len, StandardCharsets.UTF_8)
+                        val truncated = declared > avail || !json.trim().endsWith("}")
+                        log("  548 JSON${if (truncated) "（截断/分片，容错丢弃不完整部分）" else ""}: $json")
+                        val m = FW_PATTERN.matcher(json)
+                        if (m.find()) {
+                            val fw = m.group(1).orEmpty()
+                            _state.update { it.copy(fwVerStr = fw) }
+                        }
+                    }
+                } catch (e: Exception) {
+                    log("  548 解析失败已丢弃: ${e.message}")
+                }
+                send(27, 548, byteArrayOf(0))
+            }
+        }
+    }
+
+    private fun parseVersionLocked(cmd: Int, p: ByteArray) {
+        if (p.size < 10) return
+        val swL = (u(p, 1) shl 8) or u(p, 2)
+        val hwL = u(p, 3)
+        val swR = (u(p, 4) shl 8) or u(p, 5)
+        val hwR = u(p, 6)
+        val next = if (cmd == 630 && p.size >= 12) {
+            _state.value.copy(
+                swL = swL, hwL = hwL, swR = swR, hwR = hwR,
+                model = u(p, 7) or (u(p, 8) shl 8),
+                swCase = u(p, 9), hwCase = u(p, 10), primary = u(p, 11)
+            )
+        } else {
+            val fw521 = if (cmd == 521) "左SW$swL/右SW$swR/盒SW${u(p, 8)}" else _state.value.fw521
+            _state.value.copy(
+                fw521 = fw521,
+                swL = swL, hwL = hwL, swR = swR, hwR = hwR,
+                model = u(p, 7), swCase = u(p, 8), hwCase = u(p, 9), primary = u(p, 10)
+            )
+        }
+        _state.value = next
+        if (cmd == 521) saveCache(next)
+    }
+
+    private fun parseProjectLocked(p: ByteArray) {
+        try {
+            var i = 1
+            val l1 = u(p, i++)
+            var proj = st.project
+            var plat = st.platform
+            if (l1 > 0 && i + l1 <= p.size) {
+                proj = String(p, i, l1, StandardCharsets.UTF_8)
+                i += l1
+            }
+            val l2 = u(p, i++)
+            if (l2 > 0 && i + l2 <= p.size) {
+                plat = String(p, i, l2, StandardCharsets.UTF_8)
+            }
+            _state.update { it.copy(project = proj, platform = plat) }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun parseDualLocked(p: ByteArray) {
+        val list = mutableListOf<DualDevice>()
+        try {
+            val count = u(p, 1)
+            var i = 2
+            for (k in 0 until count) {
+                if (i + 11 > p.size) return
+                val mb = p.copyOfRange(i, i + 6)
+                val mac = macStr(p, i)
+                val state = u(p, i + 9)
+                val nl = u(p, i + 10)
+                if (nl < 0 || i + 11 + nl > p.size) return
+                val name = if (nl > 0) String(p, i + 11, nl, StandardCharsets.UTF_8) else mac
+                list.add(DualDevice(mac, name, state, mb))
+                i += 11 + nl
+            }
+            if (count < 0 || list.size != count) return
+        } catch (_: Exception) {
+            return
+        }
+        _state.update { it.copy(dualDevices = list) }
+    }
+
+    private fun sendTime() {
+        val c = Calendar.getInstance()
+        val y = c.get(Calendar.YEAR)
+        send(
+            27, 1289,
+            byteArrayOf(
+                (y / 100).toByte(),
+                (y % 100).toByte(),
+                (c.get(Calendar.MONTH) + 1).toByte(),
+                c.get(Calendar.DAY_OF_MONTH).toByte(),
+                c.get(Calendar.HOUR_OF_DAY).toByte(),
+                c.get(Calendar.MINUTE).toByte(),
+                c.get(Calendar.SECOND).toByte()
+            )
+        )
+    }
+}

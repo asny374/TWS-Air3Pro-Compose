@@ -1,0 +1,1075 @@
+package com.asny374.twsair3pro.ui
+
+import android.annotation.SuppressLint
+import android.app.Application
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.content.Intent
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.asny374.twsair3pro.bluetooth.ConnService
+import com.asny374.twsair3pro.bluetooth.DualDevice
+import com.asny374.twsair3pro.bluetooth.GaiaClient
+import com.asny374.twsair3pro.bluetooth.GaiaResponse
+import com.asny374.twsair3pro.bluetooth.GaiaState
+import com.asny374.twsair3pro.data.HabitTracker
+import com.asny374.twsair3pro.data.RefreshCfg
+import com.asny374.twsair3pro.data.UsageTracker
+import com.asny374.twsair3pro.widget.TwsWidget
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import java.util.Locale
+
+data class SnackbarMessage(
+    val text: String,
+    val isError: Boolean
+)
+
+data class MainUiState(
+    val tab: Int = 0, // 0耳机 1控制 2统计 3设置 4日志(仅开发者)
+    val controlSubTab: Int = 0, // 控制页子分栏：0手势 1功能与双连
+    val themeMode: Int = 2,
+    val dynamicColor: Boolean = true,
+    val animEnabled: Boolean = true,
+    val devMode: Boolean = false,
+    val devEntryRevealed: Boolean = false,
+    val logEnabled: Boolean = false,
+    val fgService: Boolean = true,
+    val framePolicy: Int = 0,
+    val pendingKeys: Set<String> = emptySet(),
+    val dualPendingMac: String = "",
+    val dualPendingAction: String = "",
+    val findTarget: Int = -1,
+    val redactLog: Boolean = true,
+    val showSpamLog: Boolean = false,
+    val habitOptionsExpanded: Boolean = false,
+    val feedbackText: String = "",
+    val feedbackIsError: Boolean = false,
+    val logVersion: Int = 0,
+    val statsVersion: Int = 0
+)
+
+@SuppressLint("MissingPermission")
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app: Context = application.applicationContext
+    private val prefs = app.getSharedPreferences("tws", Context.MODE_PRIVATE)
+    val gaia: GaiaClient = GaiaClient.get(app)
+    val gaiaState: StateFlow<GaiaState> = gaia.state
+
+    private val _uiState = MutableStateFlow(
+        MainUiState(
+            themeMode = prefs.getInt("themeMode", 2),
+            dynamicColor = prefs.getBoolean("dynamicColor", true),
+            animEnabled = prefs.getBoolean("anim", true),
+            devMode = gaia.devMode(),
+            logEnabled = gaia.logEnabled(),
+            fgService = gaia.fgService(),
+            framePolicy = gaia.framePolicy()
+        )
+    )
+    val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    private val _snackbar = MutableSharedFlow<SnackbarMessage>(extraBufferCapacity = 16)
+    val snackbar: SharedFlow<SnackbarMessage> = _snackbar.asSharedFlow()
+
+    private data class PendingOp(
+        val key: String,
+        val label: String,
+        val successText: String,
+        val ackCmd: Int,
+        val confirmCmds: IntArray,
+        val checker: (() -> Boolean)?,
+        val rollback: (() -> Unit)?,
+        val gen: Int,
+        val ackFailureOnly: Boolean = false,
+        var responseReceived: Boolean = false,
+        var timeoutJob: Job? = null
+    )
+
+    private val pendingOps = mutableMapOf<String, PendingOp>()
+    private var prevConnected = gaia.st.usable
+    private var lastFgsBucket = 0 // 0=停 1=连接中 2=已连接 3=等待重连
+    private var userConnectPending = false
+    private var fgsFailNotified = false
+
+    private var devTapCount = 0
+    private var devTapLastAt = 0L
+    private var feedbackJob: Job? = null
+
+    private var lastFindClickAt = 0L
+    private var findStartedAt = 0L
+    private var findAutoStopJob: Job? = null
+    private val findStopJobs = mutableListOf<Job>()
+
+    init {
+        viewModelScope.launch {
+            gaia.state.collect { st -> onGaiaStateChanged(st) }
+        }
+        viewModelScope.launch {
+            gaia.responses.collect { resp -> onGaiaResponse(resp) }
+        }
+        viewModelScope.launch {
+            gaia.logEvents.collect {
+                _uiState.update { it.copy(logVersion = it.logVersion + 1) }
+            }
+        }
+    }
+
+    private fun onGaiaStateChanged(st: GaiaState) {
+        if (!st.connected && pendingOps.isNotEmpty()) failAllPending()
+
+        if (st.usable && !prevConnected) {
+            showFeedback("已连接", toastToo = userConnectPending)
+            userConnectPending = false
+            lazyLoad(_uiState.value.tab)
+            val ft = _uiState.value.findTarget
+            if ((ft == 2 || ft == 4) && findStartedAt > 0L &&
+                System.currentTimeMillis() - findStartedAt >= 30_000L
+            ) {
+                lastFindClickAt = 0L
+                setFind(0)
+            }
+        } else if (!st.connected && userConnectPending && prevConnected) {
+            userConnectPending = false
+        } else if (!st.connected && !st.connecting && !st.reconnecting &&
+            userConnectPending && st.statusText.startsWith("连接失败")
+        ) {
+            showFeedback(humanStatus(st.statusText), toastToo = true)
+            userConnectPending = false
+        }
+        prevConnected = st.usable
+
+        if (st.fgFailed && !fgsFailNotified) {
+            fgsFailNotified = true
+            showFeedback("保活服务没能启动，退到后台连接可能被系统断开", toastToo = true)
+        }
+        if (!st.fgFailed) fgsFailNotified = false
+
+        // 仅在保活通知状态桶变化时更新前台服务，避免每帧电量回包刷 IPC，同时保证重连文案同步更新
+        val fgsBucket = when {
+            !gaia.fgService() -> 0
+            st.usable -> 2
+            st.connecting -> 1
+            st.reconnecting -> 3
+            else -> 0
+        }
+        if (fgsBucket != 0 && fgsBucket != lastFgsBucket) {
+            lastFgsBucket = fgsBucket
+            if (!gaia.ensureForegroundService("状态切换($fgsBucket)")) {
+                if (!fgsFailNotified) {
+                    fgsFailNotified = true
+                    showFeedback("保活服务没能启动，退到后台连接可能被系统断开", toastToo = true)
+                }
+            } else {
+                fgsFailNotified = false
+            }
+        } else if (fgsBucket == 0 && lastFgsBucket != 0) {
+            lastFgsBucket = 0
+            if (!st.connected && !st.connecting && !st.reconnecting && gaia.isManualDisconnect()) {
+                gaia.stopForegroundService()
+            }
+        }
+
+        _uiState.update { it.copy(statsVersion = it.statsVersion + 1) }
+    }
+
+    private fun onGaiaResponse(resp: GaiaResponse) {
+        if (pendingOps.isEmpty()) return
+        for ((key, op) in pendingOps.entries.toList()) {
+            if (op.gen != gaia.gen()) continue
+
+            // 修复：cmd 305 若返回 1 字节短失败包（无子类型），同时匹配 long / triple
+            val isShort305Fail = resp.isResp && resp.cmd == 305 && resp.status != 0 &&
+                (op.ackCmd == 3055 || op.ackCmd == 3056)
+
+            if ((resp.isResp && resp.cmd == op.ackCmd) || isShort305Fail) {
+                if (resp.status != 0) {
+                    removePending(key)
+                    op.rollback?.invoke()
+                    val detail = if (gaia.devMode()) "（状态字 ${resp.status}）" else ""
+                    showFeedback("${op.label}失败：耳机拒绝了，没生效，再试一次$detail", toastToo = true)
+                    continue
+                }
+                op.responseReceived = true
+                if (!op.ackFailureOnly) {
+                    succeedOp(key, op)
+                    continue
+                }
+            }
+            if (resp.isResp && resp.status != 0) continue
+            if (op.checker != null && resp.cmd in op.confirmCmds) {
+                op.responseReceived = true
+                if (op.checker.invoke()) {
+                    succeedOp(key, op)
+                }
+            }
+        }
+    }
+
+    fun setTab(newTab: Int) {
+        val safe = if (newTab == 4 && !gaia.devMode()) 3 else newTab.coerceIn(0, 4)
+        _uiState.update { it.copy(tab = safe) }
+        lazyLoad(safe)
+    }
+
+    fun setControlSubTab(sub: Int) {
+        _uiState.update { it.copy(controlSubTab = sub.coerceIn(0, 1)) }
+    }
+
+    fun onVersionTappedForDev() {
+        val cur = _uiState.value
+        if (!cur.devMode && !cur.devEntryRevealed) {
+            val now = System.currentTimeMillis()
+            if (now - devTapLastAt > 2000L) devTapCount = 0
+            devTapLastAt = now
+            devTapCount++
+            if (devTapCount >= 5) {
+                devTapCount = 0
+                _uiState.update { it.copy(devEntryRevealed = true) }
+                showFeedback("开发者模式开关已出现", toastToo = true)
+            } else if (devTapCount >= 2) {
+                showFeedback("再点 ${5 - devTapCount} 次开启开发者模式入口", toastToo = true)
+            }
+        }
+    }
+
+    fun onForegroundChanged(fg: Boolean) {
+        gaia.setForeground(fg)
+        if (fg) {
+            lazyLoad(_uiState.value.tab)
+            val ft = _uiState.value.findTarget
+            if ((ft == 2 || ft == 4) && findStartedAt > 0L) {
+                val remain = (30_000L - (System.currentTimeMillis() - findStartedAt)).coerceAtLeast(0L)
+                findAutoStopJob?.cancel()
+                findAutoStopJob = viewModelScope.launch {
+                    delay(remain)
+                    val curFt = _uiState.value.findTarget
+                    if ((curFt == 2 || curFt == 4) && gaia.st.connected) {
+                        lastFindClickAt = 0L
+                        setFind(0)
+                    }
+                }
+            }
+        }
+    }
+
+    fun onActivityFinishing() {
+        if (!gaia.fgService()) {
+            val ringing = stopFindBeforeDisconnect()
+            if (ringing) {
+                val gen = gaia.gen()
+                Thread({
+                    try {
+                        Thread.sleep(800L)
+                    } catch (_: Exception) {
+                    }
+                    // 校验代次，防止 800ms 内重新打开 App 并连接后被误断
+                    if (gaia.gen() == gen) gaia.disconnectManual()
+                }, "find-stop-disconnect").start()
+            } else {
+                gaia.disconnectManual()
+            }
+        }
+    }
+
+    fun autoConnectLast(hasBtPerm: Boolean) {
+        if (gaia.st.connected || gaia.st.connecting || gaia.st.reconnecting ||
+            gaia.isManualDisconnect() || gaia.lastMac().isEmpty() || !hasBtPerm
+        ) return
+        val ad = adapter() ?: return
+        if (!ad.isEnabled) return
+        try {
+            val d = ad.getRemoteDevice(gaia.lastMac())
+            if (d.bondState == BluetoothDevice.BOND_BONDED) {
+                connectDevice(d, byUser = false)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun adapter(): BluetoothAdapter? =
+        app.getSystemService(BluetoothManager::class.java)?.adapter
+
+    fun connectDevice(dev: BluetoothDevice, byUser: Boolean) {
+        userConnectPending = byUser
+        showFeedback("正在连接…", toastToo = false)
+        gaia.connect(dev, byUser)
+    }
+
+    fun reconnectLast(): Boolean {
+        val ad = adapter() ?: run {
+            showFeedback("这台手机没有蓝牙，无法连接", toastToo = true)
+            return false
+        }
+        if (!ad.isEnabled) {
+            showFeedback("蓝牙没开，先打开蓝牙", toastToo = true)
+            return false
+        }
+        if (gaia.lastMac().isEmpty()) {
+            showFeedback("没有上次耳机记录，请在首页选择耳机连接", toastToo = true)
+            return false
+        }
+        try {
+            val last = ad.getRemoteDevice(gaia.lastMac())
+            if (last.bondState != BluetoothDevice.BOND_BONDED) {
+                showFeedback("上次耳机配对已被删除，请在系统蓝牙里重新配对", toastToo = true)
+                return false
+            }
+        } catch (_: Exception) {
+        }
+        userConnectPending = true
+        showFeedback("正在连接…", toastToo = false)
+        if (!gaia.reconnect()) {
+            userConnectPending = false
+            showFeedback("上次耳机暂时连不上，确认耳机在附近、盒盖打开，再试一次", toastToo = true)
+            return false
+        }
+        return true
+    }
+
+    fun disconnectByUser() {
+        userConnectPending = false
+        val ringing = stopFindBeforeDisconnect()
+        val doDisc = {
+            gaia.disconnectManual()
+            lastFgsBucket = 0
+            showFeedback("已断开", toastToo = true)
+        }
+        if (ringing) {
+            showFeedback("正在停止响铃…", toastToo = false)
+            val gen = gaia.gen()
+            viewModelScope.launch {
+                delay(800L)
+                if (gaia.gen() == gen) doDisc()
+            }
+        } else {
+            doDisc()
+        }
+    }
+
+    fun lazyLoad(t: Int) {
+        if (!gaia.st.connected) return
+        when (t) {
+            0 -> {
+                // 首页需要入耳检测与低延迟快捷状态
+                gaia.send(515)
+                gaia.send(593)
+            }
+            1 -> {
+                // 控制页：手势 + 功能 + 双连
+                gaia.send(514)
+                gaia.send(561, 5)
+                gaia.send(561, 6)
+                gaia.send(515)
+                gaia.send(523)
+                gaia.send(593)
+                gaia.send(594)
+                if (gaia.devMode()) {
+                    gaia.send(595)
+                    gaia.send(516)
+                    gaia.send(517)
+                }
+                gaia.send(544)
+                gaia.send(608)
+                gaia.send(588)
+                gaia.send(585)
+                if (gaia.devMode()) {
+                    gaia.send(539)
+                    gaia.send(533)
+                    gaia.send(541)
+                }
+            }
+        }
+    }
+
+    fun refreshBattery() {
+        gaia.sendForce(519)
+        gaia.sendForce(525)
+        showFeedback("正在刷新电量…", toastToo = false)
+    }
+
+    fun refreshGestures() {
+        if (!gaia.usable()) return
+        gaia.sendForce(514)
+        gaia.send(561, 5)
+        gaia.send(561, 6)
+        showFeedback("正在刷新手势配置…", toastToo = false)
+    }
+
+    fun refreshFeatures() {
+        if (!gaia.usable()) return
+        gaia.sendForce(515)
+        gaia.sendForce(523)
+        gaia.sendForce(593)
+        gaia.sendForce(594)
+        if (gaia.devMode()) {
+            gaia.sendForce(595)
+            gaia.sendForce(516)
+            gaia.sendForce(517)
+        }
+        gaia.sendForce(544)
+        showFeedback("正在刷新功能状态…", toastToo = false)
+    }
+
+    fun setNoise(mode: Int, level: Int) {
+        val safeLevel = if (level == 1 || level == 4) level else 4
+        val name = when {
+            mode == 1 -> "关闭降噪"
+            mode == 2 -> "通透"
+            safeLevel == 1 -> "轻度降噪"
+            else -> "均衡降噪"
+        }
+        val st = gaia.st
+        val isPending = pendingOps.containsKey("noise")
+        if (st.noiseMode == mode && mode != 0 && !isPending) {
+            showFeedback("已是「$name」", toastToo = true)
+            return
+        }
+        if (st.noiseMode == mode && st.ancLevel == safeLevel && !isPending) {
+            showFeedback("已是「$name」", toastToo = true)
+            return
+        }
+        val prevMode = st.noiseMode
+        val prevLevel = st.ancLevel
+        if (!beginOp(
+                key = "noise",
+                doingText = "正在切换降噪…",
+                successText = "已切换到「$name」",
+                ackCmd = 304,
+                confirmCmds = intArrayOf(560),
+                checker = { gaia.st.noiseMode == mode && gaia.st.ancLevel == safeLevel },
+                rollback = {
+                    gaia.restoreNoise(prevMode, prevLevel)
+                    gaia.send(560)
+                }
+            )
+        ) return
+
+        if (!gaia.send(304, mode, safeLevel, 0)) {
+            failOp("noise", "未连接，设置未发送")
+            return
+        }
+        gaia.setOptimisticNoise(mode, safeLevel)
+        val gen = gaia.gen()
+        viewModelScope.launch {
+            delay(900L)
+            if (gaia.gen() == gen && gaia.usable()) gaia.sendForce(560)
+        }
+    }
+
+    fun setFind(code: Int) {
+        val now = System.currentTimeMillis()
+        if (code == 0 && pendingOps.containsKey("find")) {
+            removePending("find")
+        } else if (pendingOps.containsKey("find") ||
+            (_uiState.value.findTarget == code && now - lastFindClickAt < 1200L)
+        ) {
+            showFeedback("查找操作进行中…", toastToo = false)
+            return
+        }
+        findStopJobs.forEach { it.cancel() }
+        findStopJobs.clear()
+        lastFindClickAt = now
+        val start = code == 2 || code == 4
+        val name = when (code) {
+            2 -> "左耳响铃"
+            4 -> "右耳响铃"
+            else -> "停止响铃"
+        }
+        if (!beginOp(
+                key = "find",
+                doingText = "正在$name…",
+                successText = if (start) "${name}已开启（30秒自动停止）" else "已发停止（左停+右停+双停）",
+                ackCmd = if (start) 288 else -1,
+                confirmCmds = intArrayOf(544),
+                checker = {
+                    if (start) gaia.st.findState == code
+                    else gaia.st.findState == 0 && System.currentTimeMillis() - lastFindClickAt >= 650L
+                },
+                rollback = { gaia.sendForce(544) }
+            )
+        ) return
+
+        _uiState.update { it.copy(findTarget = code) }
+        val ok = if (start) {
+            gaia.send(288, code)
+        } else {
+            val firstOk = gaia.send(288, 3)
+            findStopJobs += viewModelScope.launch {
+                delay(300L)
+                if (_uiState.value.findTarget == 0) gaia.send(288, 5)
+            }
+            findStopJobs += viewModelScope.launch {
+                delay(600L)
+                if (_uiState.value.findTarget == 0) gaia.send(288, 0)
+            }
+            firstOk
+        }
+        if (!ok) {
+            if (start) {
+                _uiState.update { it.copy(findTarget = -1) }
+                failOp("find", "未连接，设置未发送")
+            } else {
+                gaia.log("停止首帧发送失败，保留保险继续发后续停止段")
+                failOp("find", "停止首帧未发送，继续重试停止")
+            }
+            return
+        }
+        if (start) {
+            findAutoStopJob?.cancel()
+            findStartedAt = now
+            findAutoStopJob = viewModelScope.launch {
+                delay(30_000L)
+                val curFt = _uiState.value.findTarget
+                if ((curFt == 2 || curFt == 4) && gaia.st.connected) {
+                    gaia.log("查找响铃30秒到，自动发停止")
+                    lastFindClickAt = 0L
+                    setFind(0)
+                }
+            }
+        }
+        val gen = gaia.gen()
+        viewModelScope.launch {
+            delay(900L)
+            if (gaia.gen() == gen && gaia.usable()) gaia.sendForce(544)
+        }
+    }
+
+    private fun stopFindBeforeDisconnect(): Boolean {
+        val ft = _uiState.value.findTarget
+        val fs = gaia.st.findState
+        if (gaia.st.connected && (ft == 2 || ft == 4 || fs == 1 || fs == 2 || fs == 4)) {
+            gaia.log("断开前先发停止查找（左停+右停+双停）")
+            gaia.send(288, 3)
+            gaia.send(288, 5)
+            gaia.send(288, 0)
+            _uiState.update { it.copy(findTarget = 0) }
+            return true
+        }
+        return false
+    }
+
+    fun switchOp(key: String, label: String, setCmd: Int, getCmd: Int, v: Int, cur: () -> Int) {
+        if (!beginOp(
+                key = key,
+                doingText = "正在设置$label…",
+                successText = "$label${if (v == 1) "已开启" else "已关闭"}",
+                ackCmd = setCmd,
+                confirmCmds = intArrayOf(getCmd),
+                checker = { cur() == v },
+                rollback = { gaia.send(getCmd) }
+            )
+        ) return
+        if (!gaia.send(setCmd, v)) {
+            failOp(key, "未连接，设置未发送")
+            return
+        }
+        viewModelScope.launch {
+            delay(400L)
+            gaia.send(getCmd)
+        }
+    }
+
+    fun sendOp(
+        key: String,
+        label: String,
+        successText: String,
+        ackCmd: Int,
+        confirmCmds: IntArray,
+        checker: () -> Boolean,
+        sendAction: () -> Boolean,
+        rollbackQuery: () -> Unit,
+        readbackCmd: Int = -1
+    ) {
+        if (!beginOp(
+                key = key,
+                doingText = "正在设置$label…",
+                successText = successText,
+                ackCmd = ackCmd,
+                confirmCmds = confirmCmds,
+                checker = checker,
+                rollback = rollbackQuery
+            )
+        ) return
+        if (!sendAction()) {
+            failOp(key, "未连接，设置未发送")
+            return
+        }
+        if (readbackCmd > 0) {
+            viewModelScope.launch {
+                delay(400L)
+                gaia.send(readbackCmd)
+            }
+        }
+    }
+
+    fun setDoubleGesture(isLeft: Boolean, code: Int) {
+        val st = gaia.st
+        val label = if (isLeft) "左耳双击" else "右耳双击"
+        sendOp(
+            key = "double",
+            label = label,
+            successText = "${label}已设置",
+            ackCmd = 258,
+            confirmCmds = intArrayOf(514),
+            checker = { if (isLeft) gaia.st.doubleL == code else gaia.st.doubleR == code },
+            sendAction = {
+                val ok = if (isLeft) {
+                    if (st.doubleR < 0) false else gaia.send(258, code, st.doubleR)
+                } else {
+                    if (st.doubleL < 0) false else gaia.send(258, st.doubleL, code)
+                }
+                viewModelScope.launch { delay(400L); gaia.send(514) }
+                ok
+            },
+            rollbackQuery = { gaia.send(514) }
+        )
+    }
+
+    fun setLongOrTripleGesture(isLong: Boolean, isLeft: Boolean, code: Int) {
+        val st = gaia.st
+        val type = if (isLong) 5 else 6
+        val key = if (isLong) "long" else "triple"
+        val ackCmd = if (isLong) 3055 else 3056
+        val label = (if (isLeft) "左耳" else "右耳") + (if (isLong) "长按" else "三击")
+        sendOp(
+            key = key,
+            label = label,
+            successText = "${label}已设置",
+            ackCmd = ackCmd,
+            confirmCmds = intArrayOf(561),
+            checker = {
+                if (isLong) {
+                    if (isLeft) gaia.st.longL == code else gaia.st.longR == code
+                } else {
+                    if (isLeft) gaia.st.tripleL == code else gaia.st.tripleR == code
+                }
+            },
+            sendAction = {
+                val other = if (isLong) (if (isLeft) st.longR else st.longL)
+                else (if (isLeft) st.tripleR else st.tripleL)
+                val ok = if (other < 0) false else {
+                    if (isLeft) gaia.send(305, type, code, other)
+                    else gaia.send(305, type, other, code)
+                }
+                viewModelScope.launch { delay(400L); gaia.send(561, type) }
+                ok
+            },
+            rollbackQuery = { gaia.send(561, type) }
+        )
+    }
+
+    fun setDualSwitch(v: Int) {
+        if (pendingOps.containsKey("dualsw") || pendingOps.containsKey("dualdel")) {
+            showFeedback("双连接操作进行中，等它完成再试", toastToo = true)
+            return
+        }
+        val st = gaia.st
+        if (st.localMac.isEmpty()) {
+            showFeedback("还没读到本机地址，正在重新读取，请稍后再试", toastToo = true)
+            gaia.sendForce(608)
+            return
+        }
+        if (!beginOp(
+                key = "dual",
+                doingText = "正在设置双连接…",
+                successText = "双连接${if (v == 1) "已开启" else "已关闭"}",
+                ackCmd = 332,
+                confirmCmds = intArrayOf(588),
+                checker = { gaia.st.dualSwitch == v },
+                rollback = { gaia.send(588); gaia.send(585) },
+                timeoutMs = 4000L
+            )
+        ) return
+        val mac = GaiaClient.macBytes(st.localMac)
+        if (mac == null) {
+            failOp("dual", "本机地址读错了，刷新双连后再试")
+            return
+        }
+        val p = ByteArrayOutputStream().apply { write(mac); write(v) }.toByteArray()
+        if (!gaia.send(27, 332, p)) {
+            failOp("dual", "未连接，设置未发送")
+            return
+        }
+        viewModelScope.launch {
+            delay(600L)
+            gaia.send(588)
+            gaia.send(585)
+        }
+    }
+
+    fun dualSwitchTo(target: DualDevice) {
+        removePending("dualsw")
+        if (target.state == 0) {
+            showFeedback("这台设备现在没连着，正在尝试切换；不在附近的话会超时恢复原样", toastToo = false)
+        }
+        if (!beginOp(
+                key = "dualsw",
+                doingText = "正在切换双连接设备…",
+                successText = "已切换到「${target.name}」",
+                ackCmd = 330,
+                confirmCmds = intArrayOf(587, 585),
+                checker = { gaia.st.dualDevices.any { it.mac == target.mac && it.state == 2 } },
+                rollback = { gaia.send(585) },
+                timeoutMs = 4000L,
+                ackFailureOnly = true
+            )
+        ) return
+        _uiState.update { it.copy(dualPendingMac = target.mac, dualPendingAction = "switch") }
+        viewModelScope.launch { delay(600L); gaia.send(585) }
+        viewModelScope.launch { delay(2700L); gaia.send(585) }
+        val p = ByteArrayOutputStream()
+        for (dev in gaia.st.dualDevices) {
+            p.write(dev.macBytes, 0, 6)
+            p.write(if (dev.mac == target.mac) 2 else dev.state)
+        }
+        if (!gaia.send(27, 330, p.toByteArray())) {
+            failOp("dualsw", "未连接，设置未发送")
+        }
+    }
+
+    fun dualDisconnect(target: DualDevice) {
+        removePending("dualsw")
+        if (!beginOp(
+                key = "dualsw",
+                doingText = "正在断开双连接设备…",
+                successText = "已断开「${target.name}」",
+                ackCmd = 330,
+                confirmCmds = intArrayOf(587, 585),
+                checker = { gaia.st.dualDevices.any { it.mac == target.mac && it.state == 0 } },
+                rollback = { gaia.send(585) },
+                timeoutMs = 4000L,
+                ackFailureOnly = true
+            )
+        ) return
+        _uiState.update { it.copy(dualPendingMac = target.mac, dualPendingAction = "disconnect") }
+        viewModelScope.launch { delay(600L); gaia.send(585) }
+        viewModelScope.launch { delay(2700L); gaia.send(585) }
+        val p = ByteArrayOutputStream()
+        for (dev in gaia.st.dualDevices) {
+            p.write(dev.macBytes, 0, 6)
+            p.write(if (dev.mac == target.mac) 0 else dev.state)
+        }
+        if (!gaia.send(27, 330, p.toByteArray())) {
+            failOp("dualsw", "未连接，设置未发送")
+        }
+    }
+
+    fun deleteDualPairing(dev: DualDevice) {
+        val st = gaia.st
+        if (st.localMac.isEmpty()) {
+            showFeedback("还没读到本机地址，正在重新读取，请稍后再试", toastToo = true)
+            gaia.sendForce(608)
+            return
+        }
+        if (!beginOp(
+                key = "dualdel",
+                doingText = "正在删除配对记录…",
+                successText = "配对记录已删除",
+                ackCmd = 333,
+                confirmCmds = intArrayOf(585),
+                checker = { gaia.st.dualDevices.none { it.mac == dev.mac } },
+                rollback = { gaia.send(585) },
+                timeoutMs = 4000L,
+                ackFailureOnly = true
+            )
+        ) return
+        viewModelScope.launch { delay(2700L); gaia.send(585) }
+        if (dev.macBytes.size != 6) {
+            failOp("dualdel", "这台设备的地址读错了，刷新双连后再试")
+            return
+        }
+        val lm = GaiaClient.macBytes(st.localMac)
+        if (lm == null) {
+            failOp("dualdel", "本机地址读错了，刷新双连后再试")
+            return
+        }
+        val p = ByteArrayOutputStream().apply {
+            write(dev.macBytes, 0, 6)
+            write(lm, 0, 6)
+        }.toByteArray()
+        if (!gaia.send(27, 333, p)) {
+            failOp("dualdel", "未连接，设置未发送")
+            return
+        }
+        viewModelScope.launch { delay(600L); gaia.send(585) }
+    }
+
+    fun refreshDual() {
+        gaia.sendForce(608)
+        gaia.send(588)
+        gaia.send(585)
+        showFeedback("正在刷新双连接…", toastToo = false)
+    }
+
+    // ---- 设置项 ----
+    fun setDevMode(enabled: Boolean) {
+        gaia.setDevMode(enabled)
+        TwsWidget.onCfgChanged(app)
+        gaia.refreshBatPoll()
+        _uiState.update { cur ->
+            val nextTab = if (!enabled && cur.tab == 4) 3 else cur.tab
+            cur.copy(
+                devMode = enabled,
+                devEntryRevealed = if (!enabled) false else cur.devEntryRevealed,
+                tab = nextTab,
+                logVersion = cur.logVersion + 1
+            )
+        }
+        if (!enabled) devTapCount = 0
+        if (enabled) showFeedback("开发者模式已开启", toastToo = true)
+    }
+
+    fun setLogEnabled(enabled: Boolean) {
+        gaia.setLogEnabled(enabled)
+        _uiState.update { it.copy(logEnabled = enabled) }
+        showFeedback("记录日志${if (enabled) "已开启" else "已关闭"}", toastToo = true)
+    }
+
+    fun setDynamicColor(enabled: Boolean) {
+        prefs.edit().putBoolean("dynamicColor", enabled).apply()
+        _uiState.update { it.copy(dynamicColor = enabled) }
+        showFeedback("莫奈取色${if (enabled) "已开启" else "已关闭"}", toastToo = true)
+    }
+
+    fun setThemeMode(mode: Int) {
+        prefs.edit().putInt("themeMode", mode).apply()
+        _uiState.update { it.copy(themeMode = mode) }
+        val names = arrayOf("跟随系统", "浅色", "深色")
+        showFeedback("主题：${names.getOrElse(mode) { "深色" }}", toastToo = true)
+    }
+
+    fun setAnimEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("anim", enabled).apply()
+        _uiState.update { it.copy(animEnabled = enabled) }
+        showFeedback("动画效果${if (enabled) "已开启" else "已关闭"}", toastToo = true)
+    }
+
+    fun setFramePolicy(policy: Int) {
+        gaia.setFramePolicy(policy)
+        _uiState.update { it.copy(framePolicy = policy) }
+        showFeedback(
+            if (policy == 0) "已切换到开源分层策略，重新连接生效" else "已切换到官方统一策略，重新连接生效",
+            toastToo = true
+        )
+    }
+
+    fun setFgService(enabled: Boolean) {
+        gaia.setFgService(enabled)
+        _uiState.update { it.copy(fgService = enabled) }
+        if (enabled && (gaia.st.connected || gaia.st.connecting || gaia.st.reconnecting)) {
+            gaia.clearFgFailed()
+            fgsFailNotified = false
+            if (!gaia.ensureForegroundService("用户开启保活")) {
+                gaia.markFgFailed()
+                showFeedback("保活服务没能启动，退到后台连接可能被系统断开", toastToo = true)
+                return
+            }
+            lastFgsBucket = when {
+                gaia.st.usable -> 2
+                gaia.st.connecting -> 1
+                gaia.st.reconnecting -> 3
+                else -> 0
+            }
+        } else if (!enabled) {
+            lastFgsBucket = 0
+            gaia.stopForegroundService()
+        }
+        showFeedback("前台服务保连接${if (enabled) "已开启" else "已关闭"}", toastToo = true)
+    }
+
+    fun toggleRedactLog() = _uiState.update { it.copy(redactLog = !it.redactLog) }
+    fun toggleSpamLog() = _uiState.update { it.copy(showSpamLog = !it.showSpamLog) }
+    fun toggleHabitOptions() = _uiState.update { it.copy(habitOptionsExpanded = !it.habitOptionsExpanded) }
+
+    fun clearLogs() {
+        gaia.clearLog()
+        _uiState.update { it.copy(logVersion = it.logVersion + 1) }
+    }
+
+    fun bumpStats() = _uiState.update { it.copy(statsVersion = it.statsVersion + 1) }
+
+    fun isSpamLog(line: String): Boolean =
+        line.contains("cmd=548") || line.contains("548 JSON") || line.contains("(使用数据)")
+
+    fun exportLogText(): String {
+        var t = gaia.logText()
+        if (t.length > 200_000) t = t.substring(t.length - 200_000)
+        if (!_uiState.value.redactLog) return t
+        val st = gaia.st
+        t = t.replace(Regex("(?i)([0-9A-F]{2}:){5}[0-9A-F]{2}"), "**:**:**:**:**:**")
+        t = t.replace(Regex("(?i)\\b[0-9A-F]{12}\\b"), "***MAC***")
+        // 精确脱敏含本机/双连设备 6 字节 MAC 的十六进制空格序列，不误伤普通电量/降噪帧
+        val hexMacs = buildList {
+            if (st.deviceMac.isNotEmpty()) add(st.deviceMac.replace(":", " "))
+            if (st.localMac.isNotEmpty()) add(st.localMac.replace(":", " "))
+            st.dualDevices.forEach { if (it.mac.isNotEmpty()) add(it.mac.replace(":", " ")) }
+        }
+        for (hm in hexMacs) {
+            t = t.replace(hm, "** ** ** ** ** **", ignoreCase = true)
+        }
+        if (st.deviceName.isNotEmpty()) t = t.replace(st.deviceName, "***DEV***")
+        for (d in st.dualDevices) if (d.name.isNotEmpty()) t = t.replace(d.name, "***DEV***")
+        if (st.sn.isNotEmpty()) t = t.replace(st.sn, "***SN***")
+        if (st.deviceMac.isNotEmpty()) t = t.replace(st.deviceMac, "***MAC***")
+        if (st.localMac.isNotEmpty()) t = t.replace(st.localMac, "***MAC***")
+        for (d in st.dualDevices) if (d.mac.isNotEmpty()) t = t.replace(d.mac, "***MAC***")
+        return t
+    }
+
+    // ---- 待确认操作管理 ----
+    private fun beginOp(
+        key: String,
+        doingText: String,
+        successText: String,
+        ackCmd: Int,
+        confirmCmds: IntArray,
+        checker: (() -> Boolean)?,
+        rollback: (() -> Unit)?,
+        timeoutMs: Long = 2500L,
+        ackFailureOnly: Boolean = false
+    ): Boolean {
+        if (pendingOps.containsKey(key)) {
+            showFeedback("正在设置…", toastToo = false)
+            return false
+        }
+        if (!gaia.st.connected) {
+            showFeedback("未连接，设置未发送", toastToo = true)
+            return false
+        }
+        val op = PendingOp(
+            key = key,
+            label = doingText.replace("正在", "").replace("…", ""),
+            successText = successText,
+            ackCmd = ackCmd,
+            confirmCmds = confirmCmds,
+            checker = checker,
+            rollback = rollback,
+            gen = gaia.gen(),
+            ackFailureOnly = ackFailureOnly
+        )
+        op.timeoutJob = viewModelScope.launch {
+            delay(timeoutMs)
+            if (op.responseReceived && op.checker?.invoke() == true) {
+                succeedOp(key, op)
+                return@launch
+            }
+            if (pendingOps[key] !== op) return@launch
+            removePending(key)
+            op.rollback?.invoke()
+            showFeedback("${op.label}没等到耳机回应，可能没生效，以当前显示为准", toastToo = true)
+        }
+        pendingOps[key] = op
+        syncPendingKeys()
+        showFeedback(doingText, toastToo = false)
+        return true
+    }
+
+    private fun succeedOp(key: String, op: PendingOp) {
+        if (pendingOps[key] !== op) return
+        removePending(key)
+        if (key == "find" && _uiState.value.findTarget == 0) {
+            findAutoStopJob?.cancel()
+            findAutoStopJob = null
+            findStartedAt = 0L // 修复：原版误写进了注释
+            _uiState.update { it.copy(findTarget = -1) }
+        }
+        showFeedback(op.successText, toastToo = true)
+    }
+
+    private fun failOp(key: String, msg: String) {
+        val op = removePending(key) ?: return
+        op.rollback?.invoke()
+        showFeedback(msg, toastToo = true)
+    }
+
+    private fun failAllPending() {
+        if (pendingOps.isEmpty()) return
+        val all = pendingOps.values.toList()
+        pendingOps.clear()
+        syncPendingKeys()
+        for (op in all) {
+            op.timeoutJob?.cancel()
+            op.rollback?.invoke()
+        }
+        showFeedback("连接已断开，设置可能未生效", toastToo = true)
+    }
+
+    private fun removePending(key: String): PendingOp? {
+        val op = pendingOps.remove(key)
+        op?.timeoutJob?.cancel()
+        if (key == "dualsw") {
+            _uiState.update { it.copy(dualPendingMac = "", dualPendingAction = "") }
+        }
+        syncPendingKeys()
+        return op
+    }
+
+    private fun syncPendingKeys() {
+        _uiState.update { it.copy(pendingKeys = pendingOps.keys.toSet()) }
+    }
+
+    fun showFeedback(s: String, toastToo: Boolean) {
+        val err = isErrorText(s)
+        if (toastToo) {
+            feedbackJob?.cancel()
+            _uiState.update { it.copy(feedbackText = "") }
+            _snackbar.tryEmit(SnackbarMessage(s, err))
+            return
+        }
+        feedbackJob?.cancel()
+        _uiState.update { it.copy(feedbackText = s, feedbackIsError = err) }
+        if (s.isNotEmpty()) {
+            feedbackJob = viewModelScope.launch {
+                delay(if (err) 5000L else 3000L)
+                _uiState.update { it.copy(feedbackText = "") }
+            }
+        }
+    }
+
+    fun humanStatus(raw: String?): String {
+        if (raw.isNullOrEmpty()) return "未连接"
+        if (raw.startsWith("连接失败")) {
+            val m = raw.lowercase(Locale.US)
+            val msg = when {
+                m.contains("permission") || m.contains("security") ->
+                    "连接失败：没有蓝牙权限，去设置里打开「附近设备」"
+                m.contains("timeout") || m.contains("timed out") ->
+                    "连接超时：耳机可能不在附近，或正连着别的设备"
+                m.contains("refused") || m.contains("rejected") ->
+                    "连接失败：耳机拒绝了连接，可能正连着别的设备，先断开那边再试"
+                m.contains("busy") || m.contains("already") ->
+                    "连接失败：蓝牙正忙，稍等几秒再试"
+                else -> "连接失败：没连上耳机，确认耳机在附近、盒盖打开，再点连接"
+            }
+            return if (gaia.devMode()) "$msg（原始：$raw）" else msg
+        }
+        if (raw.startsWith("握手状态异常")) {
+            return "已连接但耳机没正常回应，断开重连试试" + if (gaia.devMode()) "（原始：$raw）" else ""
+        }
+        if (raw == "配对已删除") return "配对已被删除，请在系统蓝牙里重新配对"
+        return raw
+    }
+
+    private fun isErrorText(s: String): Boolean {
+        val keys = arrayOf(
+            "失败", "未响应", "未生效", "未发送", "无法", "拒绝",
+            "异常", "没能", "没开", "没等到", "没连上", "打不开",
+            "还没有", "还没读到", "连接已断开", "没有蓝牙权限", "没有上次",
+            "没给", "读错"
+        )
+        return keys.any { s.contains(it) }
+    }
+}
