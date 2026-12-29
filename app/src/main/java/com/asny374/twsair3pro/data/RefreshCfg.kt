@@ -8,12 +8,10 @@ import android.content.SharedPreferences
  * 关开发者模式所有 getter 回默认值（存储值保留，再开恢复）。
  */
 object RefreshCfg {
-    const val K_WIDGET = "devWidgetSec"       // 小部件刷新间隔(普通) 秒
+    const val K_WIDGET = "devWidgetSec"       // 小部件刷新间隔 秒
     const val K_THROTTLE = "devThrottleMs"    // 状态节流 毫秒
     const val K_BATCH = "devBatchMs"          // 连接批查询间隔 毫秒
     const val K_BATPOLL = "devBatPollSec"     // 电量轮询间隔 秒(0=关)
-    const val K_PEAK = "devPeakSec"           // 习惯预测·常用刷新 秒
-    const val K_OFFPEAK = "devOffpeakMin"     // 习惯预测·非常用刷新 分钟
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.getSharedPreferences("tws", Context.MODE_PRIVATE)
@@ -35,8 +33,6 @@ object RefreshCfg {
             .remove(K_THROTTLE)
             .remove(K_BATCH)
             .remove(K_BATPOLL)
-            .remove(K_PEAK)
-            .remove(K_OFFPEAK)
             .apply()
     }
 
@@ -44,8 +40,6 @@ object RefreshCfg {
     fun throttleMs(ctx: Context): Int = get(ctx, K_THROTTLE, 800, 0, 5000)
     fun batchMs(ctx: Context): Int = get(ctx, K_BATCH, 0, 0, 500)
     fun batPollSec(ctx: Context): Int = get(ctx, K_BATPOLL, 0, 0, 600)
-    fun peakSec(ctx: Context): Int = get(ctx, K_PEAK, 60, 15, 600)
-    fun offpeakMin(ctx: Context): Int = get(ctx, K_OFFPEAK, 15, 1, 60)
 
     /** 存储的原始值（开发者模式 UI 显示用，不受开关影响） */
     fun raw(ctx: Context, key: String, def: Int): Int = prefs(ctx).getInt(key, def)

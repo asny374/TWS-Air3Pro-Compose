@@ -14,17 +14,12 @@ import android.util.TypedValue
 import android.widget.RemoteViews
 import com.asny374.twsair3pro.R
 import com.asny374.twsair3pro.bluetooth.GaiaClient
-import com.asny374.twsair3pro.data.HabitTracker
 import com.asny374.twsair3pro.data.RefreshCfg
 import com.asny374.twsair3pro.ui.MainActivity
 import java.util.Locale
-import kotlin.math.roundToLong
 
 /**
  * 自适应桌面小部件（2x1 / 4x1 / 2x2 / 4x2，API 31+ SizeF 尺寸映射 + 莫奈动态色）。
- * 修复：
- * 1. 乐观切换降噪后 900ms 校验与 3000ms 回滚绑定连接代次 gen()，杜绝重连竞态；
- * 2. ancLevel 仅允许 1（轻度）或 4（均衡），避免将异常值 0/2/3 发回耳机。
  */
 class TwsWidget : AppWidgetProvider() {
 
@@ -60,26 +55,17 @@ class TwsWidget : AppWidgetProvider() {
                 } catch (_: Exception) {
                     return@Runnable
                 }
-                GaiaClient.peek()?.preconnectIfPeak()
                 refreshNow(app)
                 scheduleNext(app)
             }
             scheduledRun = run
-            val periodSec = if (HabitTracker.enabled(ctx)) {
-                if (HabitTracker.isPeak(ctx)) RefreshCfg.peakSec(ctx).toLong()
-                else RefreshCfg.offpeakMin(ctx) * 60L
-            } else {
-                RefreshCfg.widgetSec(ctx).toLong()
-            }
+            val periodSec = RefreshCfg.widgetSec(ctx).toLong()
             UI.postDelayed(run, periodSec * 1000L)
         }
 
         @Synchronized
         fun refreshThrottled(ctx: Context) {
-            val base = RefreshCfg.throttleMs(ctx).toLong()
-            val throttle = if (!HabitTracker.enabled(ctx) || base == 0L) base
-            else (base * (if (HabitTracker.isPeak(ctx)) HabitTracker.peakMulPct(ctx)
-            else HabitTracker.offpeakMulPct(ctx)) / 100.0).roundToLong()
+            val throttle = RefreshCfg.throttleMs(ctx).toLong()
             val now = System.currentTimeMillis()
             if (now - lastRefreshAt >= throttle) {
                 refreshNow(ctx)
@@ -165,7 +151,7 @@ class TwsWidget : AppWidgetProvider() {
             val casePct = pct(batCase)
             val lineBat = batteryLine(batL, batR, caseLive, batCase, casePct)
             val multiBat = "左 ${pct(batL)}\n右 ${pct(batR)}\n盒" +
-                "${if (caseLive) " " else if (batCase >= 0) "（上次）" else "（未知）"}$casePct"
+                "${if (caseLive) " " else if (batCase >= 0) "（上次）" else " "}$casePct"
 
             val map = linkedMapOf(
                 SizeF(110f, 64f) to layout(ctx, R.layout.widget_tws_2x1, compactStatus, lineBat, noiseMode, liveAnc),
@@ -180,8 +166,20 @@ class TwsWidget : AppWidgetProvider() {
             return RemoteViews(map)
         }
 
-        private fun batteryLine(batL: Int, batR: Int, caseLive: Boolean, batCase: Int, casePct: String): String =
-            "左 ${pct(batL)}  右 ${pct(batR)}  盒${if (caseLive) " " else if (batCase >= 0) "（上次）" else "（未知）"}$casePct"
+        private fun batteryLine(
+            batL: Int,
+            batR: Int,
+            caseLive: Boolean,
+            batCase: Int,
+            casePct: String
+        ): String {
+            val caseStr = when {
+                caseLive -> "盒 $casePct"
+                batCase >= 0 -> "盒 $casePct"
+                else -> "盒 --%"
+            }
+            return "左 ${pct(batL)}  右 ${pct(batR)}  $caseStr"
+        }
 
         private fun humanStatus(raw: String?): String {
             if (raw.isNullOrEmpty()) return "未连接"
@@ -209,7 +207,6 @@ class TwsWidget : AppWidgetProvider() {
             val v = RemoteViews(ctx.packageName, layoutId)
             v.setTextViewText(R.id.widget_status, status)
             v.setTextViewText(R.id.widget_battery, battery)
-            val pred = HabitTracker.predictedAnc(ctx)
             val btnIds = intArrayOf(R.id.widget_anc_on, R.id.widget_anc_off, R.id.widget_anc_trans)
             val labels = arrayOf("降噪", "关闭", "通透")
             val btnTextColor = ctx.getColor(
@@ -217,8 +214,8 @@ class TwsWidget : AppWidgetProvider() {
                 else android.R.color.system_neutral1_400
             )
             for (mode in btnIds.indices) {
-                v.setTextViewText(btnIds[mode], if (pred == mode) "★${labels[mode]}" else labels[mode])
-                v.setTextViewTextSize(btnIds[mode], TypedValue.COMPLEX_UNIT_SP, if (pred == mode) 10f else 12f)
+                v.setTextViewText(btnIds[mode], labels[mode])
+                v.setTextViewTextSize(btnIds[mode], TypedValue.COMPLEX_UNIT_SP, 12f)
                 v.setInt(
                     btnIds[mode],
                     "setBackgroundResource",
@@ -230,7 +227,7 @@ class TwsWidget : AppWidgetProvider() {
                     !liveAnc && noiseMode == mode -> "，上次降噪模式，非当前，未连接，点击打开应用"
                     liveAnc -> "，点击切换"
                     else -> "，未连接，点击打开应用"
-                } + if (pred == mode) "，常用预测" else ""
+                }
                 v.setContentDescription(btnIds[mode], desc)
             }
             val open = PendingIntent.getActivity(

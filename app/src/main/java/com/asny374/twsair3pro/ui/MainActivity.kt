@@ -385,7 +385,7 @@ private fun TwsMainScaffold(
                 )
                 NavigationBarItem(
                     selected = ui.tab == 3 || ui.tab == 4,
-                    onClick = { vm.setTab(3) },
+                    onClick = { vm.onSettingsNavTapped() },
                     icon = { Icon(painterResource(R.drawable.ic_nav_settings), contentDescription = "设置") },
                     label = { Text("设置") }
                 )

@@ -4,11 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,32 +27,26 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.asny374.twsair3pro.bluetooth.GaiaState
-import com.asny374.twsair3pro.data.HabitTracker
 import com.asny374.twsair3pro.data.UsageTracker
 import com.asny374.twsair3pro.ui.MainUiState
 import com.asny374.twsair3pro.ui.MainViewModel
 import com.asny374.twsair3pro.ui.components.AncDonutChart
 import com.asny374.twsair3pro.ui.components.CaseBatteryLineChart
 import com.asny374.twsair3pro.ui.components.ConfirmActionDialog
-import com.asny374.twsair3pro.ui.components.HourlyHeatmapChart
 import com.asny374.twsair3pro.ui.components.SectionCard
 import com.asny374.twsair3pro.ui.components.SettingSwitchRow
-import com.asny374.twsair3pro.ui.components.SliderSettingRow
-import com.asny374.twsair3pro.widget.TwsWidget
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
 
 /**
- * 一级数据可视化与习惯分析页（原版藏在开发者模式里，现升格为核心主页面）。
+ * 一级数据可视化与使用记录页。
  */
 @Composable
 fun StatsScreen(
@@ -65,7 +56,7 @@ fun StatsScreen(
 ) {
     val ctx = LocalContext.current
     val tick = ui.statsVersion
-    var dialogKind by remember { mutableStateOf<String?>(null) }
+    var showClearUsage by remember { mutableStateOf(false) }
 
     LaunchedEffect(st.usable) {
         while (st.usable) {
@@ -74,8 +65,8 @@ fun StatsScreen(
         }
     }
 
-    when (dialogKind) {
-        "clearUsage" -> ConfirmActionDialog(
+    if (showClearUsage) {
+        ConfirmActionDialog(
             title = "清空使用记录？",
             message = "使用、充电和盒电量记录会被全部删掉，续航预测也会重新学习。",
             confirmLabel = "清空",
@@ -85,31 +76,7 @@ fun StatsScreen(
                 vm.bumpStats()
                 vm.showFeedback("使用记录已清空", toastToo = true)
             },
-            onDismiss = { dialogKind = null }
-        )
-        "resetHabitManual" -> ConfirmActionDialog(
-            title = "恢复自动判断？",
-            message = "你自己指定的常用/非常用时段会被全部清掉，改回按记录自动判断。",
-            confirmLabel = "恢复自动",
-            onConfirm = {
-                HabitTracker.resetManual(ctx)
-                TwsWidget.onCfgChanged(ctx)
-                vm.bumpStats()
-                vm.showFeedback("已恢复自动判断常用时段", toastToo = true)
-            },
-            onDismiss = { dialogKind = null }
-        )
-        "clearHabit" -> ConfirmActionDialog(
-            title = "清空习惯记录？",
-            message = "会删掉已记录的连接、开盒和降噪选择。你自己指定的常用时段会保留。",
-            confirmLabel = "清空",
-            onConfirm = {
-                HabitTracker.clearLearning(ctx)
-                TwsWidget.onCfgChanged(ctx)
-                vm.bumpStats()
-                vm.showFeedback("习惯记录已清空", toastToo = true)
-            },
-            onDismiss = { dialogKind = null }
+            onDismiss = { showClearUsage = false }
         )
     }
 
@@ -152,7 +119,7 @@ fun StatsScreen(
                         pred >= 0 -> UsageTracker.fmtDur(pred * 60000L)
                         else -> "学习中"
                     },
-                    subValue = if (st.usable && st.noiseMode in 0..2) "按${HabitTracker.ancName(st.noiseMode)}档" else null,
+                    subValue = if (st.usable && st.noiseMode in 0..2) "按${UsageTracker.ancName(st.noiseMode)}档" else null,
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
@@ -236,163 +203,7 @@ fun StatsScreen(
             )
         }
 
-        // ---- 4. 24 小时使用热力图与习惯预测 ----
-        val habitEnabled = remember(tick) { HabitTracker.enabled(ctx) }
-        val hConn = remember(tick) { HabitTracker.connCounts(ctx) }
-        val hCase = remember(tick) { HabitTracker.caseCounts(ctx) }
-        val hMan = remember(tick) { HabitTracker.manual(ctx) }
-        val peakHours = remember(tick) { BooleanArray(24) { h -> HabitTracker.isPeakHour(ctx, h) } }
-        val predictedAnc = remember(tick) { HabitTracker.predictedAnc(ctx) }
-        val isPeakNow = remember(tick) { HabitTracker.isPeak(ctx) }
-        val source = remember(tick) { HabitTracker.peakSource(ctx) }
-        val totalSamples = remember(tick) { HabitTracker.totalSamples(ctx) }
-        val hourNow = HabitTracker.hourNow()
-
-        SectionCard("24 小时使用热力图与习惯预测") {
-            SettingSwitchRow(
-                label = "开启习惯预测",
-                value = if (habitEnabled) 1 else 0,
-                onToggle = { v ->
-                    HabitTracker.setEnabled(ctx, v == 1)
-                    TwsWidget.onCfgChanged(ctx)
-                    vm.bumpStats()
-                    vm.showFeedback("习惯预测${if (v == 1) "已开启" else "已关闭"}", toastToo = true)
-                }
-            )
-            val peakText = when {
-                !habitEnabled -> "预测已关闭 · 打开后自动学习常用时段与降噪偏好"
-                isPeakNow -> "当前 ${hourNow} 时为常用时段（$source）"
-                source == "样本不足" -> "正在学习（已记录 $totalSamples 次）"
-                else -> "当前 ${hourNow} 时为非常用时段（$source）"
-            }
-            Text(peakText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
-            Text(
-                text = "当前时段预测降噪：${if (predictedAnc >= 0) "${HabitTracker.ancName(predictedAnc)} ★" else "数据还不够"}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(8.dp))
-            HourlyHeatmapChart(
-                connCounts = hConn,
-                caseCounts = hCase,
-                peakHours = peakHours,
-                currentHour = hourNow
-            )
-
-            Spacer(Modifier.height(10.dp))
-            OutlinedButton(onClick = { vm.toggleHabitOptions() }) {
-                Text(if (ui.habitOptionsExpanded) "收起习惯高级设置" else "习惯高级设置与手动时段")
-            }
-
-            if (ui.habitOptionsExpanded) {
-                Spacer(Modifier.height(8.dp))
-                SettingSwitchRow("记录连接时间", if (HabitTracker.learnConn(ctx)) 1 else 0) { v ->
-                    HabitTracker.setLearn(ctx, "habitLearnConn", v == 1); vm.bumpStats()
-                }
-                SettingSwitchRow("记录开盒时间", if (HabitTracker.learnCase(ctx)) 1 else 0) { v ->
-                    HabitTracker.setLearn(ctx, "habitLearnCase", v == 1); vm.bumpStats()
-                }
-                SettingSwitchRow("记录降噪选择", if (HabitTracker.learnAnc(ctx)) 1 else 0) { v ->
-                    HabitTracker.setLearn(ctx, "habitLearnAnc", v == 1); vm.bumpStats()
-                }
-                HabitOptSlider(ctx, vm, tick, "开始预测需要的记录数", "habitMinSamples", 6, 3, 30, 1, "次")
-                HabitOptSlider(ctx, vm, tick, "预测降噪需要的记录数", "habitAncMin", 3, 1, 10, 1, "次")
-                HabitOptSlider(ctx, vm, tick, "旧记录保留上限", "habitDecayCap", 600, 100, 2000, 100, "")
-                HabitOptSlider(ctx, vm, tick, "常用时段刷新速度", "habitPeakMul", 38, 10, 100, 2, "%")
-                HabitOptSlider(ctx, vm, tick, "非常用时段刷新速度", "habitOffpeakMul", 250, 100, 500, 25, "%")
-
-                Spacer(Modifier.height(8.dp))
-                Text("手动指定常用时段（自动 → 常用★ → 非常用·）", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(6.dp))
-                for (base in 0 until 24 step 6) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        for (h in base until base + 6) {
-                            val state = hMan[h]
-                            val label = "$h${if (state == 1) "★" else if (state == 0) "·" else ""}"
-                            val bg = when (state) {
-                                1 -> MaterialTheme.colorScheme.secondaryContainer
-                                0 -> MaterialTheme.colorScheme.surfaceContainerHighest
-                                else -> MaterialTheme.colorScheme.surface
-                            }
-                            val fg = when (state) {
-                                1 -> MaterialTheme.colorScheme.onSecondaryContainer
-                                0 -> MaterialTheme.colorScheme.onSurfaceVariant
-                                else -> MaterialTheme.colorScheme.onSurface
-                            }
-                            Surface(
-                                onClick = {
-                                    val nv = HabitTracker.cycleManual(ctx, h)
-                                    TwsWidget.onCfgChanged(ctx)
-                                    vm.gaia.preconnectIfPeak()
-                                    vm.bumpStats()
-                                    val desc = when (nv) { 1 -> "常用"; 0 -> "非常用"; else -> "自动" }
-                                    vm.showFeedback("${h}时：$desc", toastToo = true)
-                                },
-                                shape = RoundedCornerShape(8.dp),
-                                color = bg,
-                                border = if (state == 1) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(34.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = label,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (state == 1) FontWeight.Bold else FontWeight.Normal,
-                                        color = fg,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = { dialogKind = "resetHabitManual" },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("恢复自动", maxLines = 1) }
-                    OutlinedButton(
-                        onClick = { dialogKind = "clearHabit" },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("清空记录", maxLines = 1) }
-                    OutlinedButton(
-                        onClick = {
-                            val text = HabitTracker.exportText(ctx)
-                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("习惯预测记录", text))
-                            val share = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_TEXT, text)
-                            }
-                            try {
-                                ctx.startActivity(Intent.createChooser(share, "分享习惯预测记录"))
-                                vm.showFeedback("习惯报告已复制，可分享", toastToo = true)
-                            } catch (_: Exception) {
-                                vm.showFeedback("习惯报告已复制到剪贴板", toastToo = true)
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("导出", maxLines = 1) }
-                }
-            }
-        }
-
-        // ---- 5. 最近使用 & 充电历史 + CSV 导出 ----
+        // ---- 4. 最近使用 & 充电历史 + CSV 导出 ----
         SectionCard("历史记录与导出") {
             if (sess.isEmpty() && chgs.isEmpty()) {
                 Text(
@@ -459,7 +270,7 @@ fun StatsScreen(
                     modifier = Modifier.weight(1f)
                 ) { Text("导出 CSV") }
                 OutlinedButton(
-                    onClick = { dialogKind = "clearUsage" },
+                    onClick = { showClearUsage = true },
                     modifier = Modifier.weight(1f)
                 ) { Text("清空记录") }
             }
@@ -507,35 +318,4 @@ private fun MetricTile(
             }
         }
     }
-}
-
-@Composable
-private fun HabitOptSlider(
-    ctx: Context,
-    vm: MainViewModel,
-    tick: Int,
-    label: String,
-    key: String,
-    def: Int,
-    min: Int,
-    max: Int,
-    step: Int,
-    unit: String
-) {
-    val cur = remember(tick) { HabitTracker.rawOpt(ctx, key, def).coerceIn(min, max) }
-    SliderSettingRow(
-        label = label,
-        value = cur,
-        min = min,
-        max = max,
-        step = step,
-        unit = unit,
-        onValueChange = { v ->
-            HabitTracker.setOpt(ctx, key, v)
-            TwsWidget.onCfgChanged(ctx)
-        },
-        onValueChangeFinished = { v ->
-            vm.showFeedback("$label：$v$unit", toastToo = true)
-        }
-    )
 }

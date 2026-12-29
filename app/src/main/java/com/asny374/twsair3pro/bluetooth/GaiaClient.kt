@@ -12,7 +12,6 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.os.Build
 import android.os.PowerManager
-import com.asny374.twsair3pro.data.HabitTracker
 import com.asny374.twsair3pro.data.RefreshCfg
 import com.asny374.twsair3pro.data.UsageTracker
 import com.asny374.twsair3pro.widget.TwsWidget
@@ -198,7 +197,6 @@ class GaiaClient private constructor(context: Context) {
     private var lastAclEventKey = ""
     private var lastAclEventAt = 0L
     @Volatile private var lastAclConnectAt = 0L
-    @Volatile private var lastPreconnectAt = 0L
     @Volatile private var targetMac = ""
     @Volatile private var aclConnected = false
     @Volatile private var lastConfirmedNoiseMode = -1 // 独立记录已确认档位，避免乐观更新导致 Habit 漏记
@@ -518,7 +516,6 @@ class GaiaClient private constructor(context: Context) {
             val now = System.currentTimeMillis()
             if (now - lastAclAt < 2000L) return
             lastAclAt = now
-            HabitTracker.recordCase(ctx)
             if (isManualDisconnect() || st.connected || st.connecting) return
             if (now - lastAclConnectAt < 10_000L) {
                 log("ACL 事件限频，延迟补连")
@@ -573,19 +570,6 @@ class GaiaClient private constructor(context: Context) {
             }
             notifyWidget()
         }
-    }
-
-    fun preconnectIfPeak() {
-        if (!isBluetoothEnabled()) return
-        val dev = lastDevice ?: return
-        if (!HabitTracker.isPeakOrNext(ctx) || !aclConnected || isManualDisconnect() ||
-            st.connected || st.connecting
-        ) return
-        val now = System.currentTimeMillis()
-        if (now - lastPreconnectAt < 600_000L) return
-        lastPreconnectAt = now
-        log("习惯预测：常用时段预连接")
-        connect(dev, byUser = false)
     }
 
     private fun deferAclConnect(d: BluetoothDevice, delayMs: Long) {
@@ -1306,7 +1290,6 @@ class GaiaClient private constructor(context: Context) {
                         if (targetMac.isNotEmpty()) {
                             prefs.edit().putString("lastMac", targetMac).putString("cacheMac", targetMac).apply()
                         }
-                        HabitTracker.recordConn(ctx)
                         UsageTracker.onConnect(ctx)
                         startBatPoll(gen)
                         startHeartbeat(gen)
@@ -1350,14 +1333,16 @@ class GaiaClient private constructor(context: Context) {
                 val l = u(p, 1)
                 val r = u(p, 2)
                 val c = u(p, 3)
-                val bits = u(p, 4).coerceAtLeast(0)
+                val caseLive = c <= 100 // 硬件仅在至少一只耳机在盒内时上报盒电量与充电状态
+                val rawBits = u(p, 4).coerceAtLeast(0)
+                val bits = if (caseLive) rawBits else (rawBits and 3)
                 val next = _state.value.let { cur ->
                     cur.copy(
                         batL = if (l <= 100) l else -1,
                         batR = if (r <= 100) r else -1,
-                        batCase = if (c <= 100) c else cur.batCase,
-                        batCaseLive = c <= 100,
-                        batCaseAt = if (c <= 100) now else cur.batCaseAt,
+                        batCase = if (caseLive) c else cur.batCase,
+                        batCaseLive = caseLive,
+                        batCaseAt = if (caseLive) now else cur.batCaseAt,
                         chargeBits = bits,
                         cachedBat = if (l <= 100 || r <= 100) false else cur.cachedBat
                     )
@@ -1365,15 +1350,16 @@ class GaiaClient private constructor(context: Context) {
                 _state.value = next
                 saveCache(next)
                 UsageTracker.onBattery(
-                    ctx, next.batL, next.batR, next.batCase,
-                    next.batCaseLive, next.chargeBits, next.noiseMode
+                    ctx, next.batL, next.batR,
+                    if (caseLive) next.batCase else -1,
+                    caseLive, next.chargeBits, next.noiseMode
                 )
             }
             525 -> if (p.size >= 2) {
                 val w = u(p, 1)
                 if (w != st.wearRaw) {
                     _state.update { it.copy(wearRaw = w) }
-                    send(27, 519, ByteArray(0))
+                    sendForce(519) // 佩戴/入盒状态变化强制查电量，不被 2s 去重吞掉
                 }
             }
             521, 630 -> parseVersionLocked(cmd, p)
@@ -1405,14 +1391,18 @@ class GaiaClient private constructor(context: Context) {
                 _state.value = next
                 if (newMode >= 0 && newMode != prevConfirmed) {
                     lastConfirmedNoiseMode = newMode
-                    HabitTracker.recordAnc(ctx, newMode)
                     UsageTracker.onAnc(ctx, newMode)
                 }
                 saveCache(next)
             }
             629 -> if (p.size >= 2) {
                 _state.update { it.copy(earEvent629 = u(p, 1)) }
-                send(27, 519, ByteArray(0))
+                val g0 = reconnectGen.get()
+                sendForce(519) // 开/合盒或入/出盒事件立即强制查盒电量
+                scope.launch {
+                    delay(500L)
+                    if (g0 == reconnectGen.get() && usable()) sendForce(519)
+                }
             }
             514, 258 -> if (p.size >= 3) {
                 _state.update { it.copy(doubleL = u(p, 1), doubleR = u(p, 2)) }

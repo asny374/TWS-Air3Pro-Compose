@@ -5,7 +5,6 @@ import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -235,19 +234,16 @@ fun SettingsScreen(
                 DevRefreshSlider(ctx, vm, tick, "小部件刷新间隔", RefreshCfg.K_WIDGET, 300, 30, 1800, 30, "秒")
                 DevRefreshSlider(ctx, vm, tick, "连接批查询间隔", RefreshCfg.K_BATCH, 0, 0, 500, 25, "ms")
                 DevRefreshSlider(ctx, vm, tick, "电量轮询间隔（0=关）", RefreshCfg.K_BATPOLL, 0, 0, 600, 30, "秒")
-                DevRefreshSlider(ctx, vm, tick, "习惯预测·常用刷新", RefreshCfg.K_PEAK, 60, 15, 600, 15, "秒")
-                DevRefreshSlider(ctx, vm, tick, "习惯预测·非常用刷新", RefreshCfg.K_OFFPEAK, 15, 1, 60, 1, "分钟")
                 Spacer(Modifier.height(6.dp))
                 FilledTonalButton(onClick = { showResetRefresh = true }) { Text("恢复默认刷新") }
             }
         }
 
-        // ---- 4. 关于（连点 5 次解锁开发者模式） ----
+        // ---- 4. 关于 ----
         SectionCard {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { vm.onVersionTappedForDev() }
                     .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -264,7 +260,7 @@ fun SettingsScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "iQOO TWS Air3 Pro 第三方控制 App · 连点此处 5 次切换开发者入口",
+                        text = "iQOO TWS Air3 Pro 第三方控制 App",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

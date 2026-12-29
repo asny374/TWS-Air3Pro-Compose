@@ -160,7 +160,15 @@ fun HomeScreen(
                     ) {
                         BatteryArcGauge("左耳", "上次", st.batL, charging = false, dimmed = true, animate = ui.animEnabled, size = 82.dp)
                         BatteryArcGauge("右耳", "上次", st.batR, charging = false, dimmed = true, animate = ui.animEnabled, size = 82.dp)
-                        BatteryArcGauge("充电盒", "上次", st.batCase, charging = false, dimmed = true, animate = ui.animEnabled, size = 82.dp)
+                        BatteryArcGauge(
+                            label = "充电盒",
+                            subLabel = if (st.batCase >= 0) "上次入盒" else "入盒可见",
+                            percent = st.batCase,
+                            charging = false,
+                            dimmed = true,
+                            animate = ui.animEnabled,
+                            size = 82.dp
+                        )
                     }
                 }
             }
@@ -307,11 +315,11 @@ fun HomeScreen(
                         subLabel = when {
                             st.batCaseLive -> "实时"
                             st.batCase >= 0 -> "上次"
-                            else -> "未知"
+                            else -> "待入盒"
                         },
                         percent = st.batCase,
                         charging = st.batCaseLive && (st.chargeBits and 4) != 0,
-                        dimmed = !st.batCaseLive,
+                        dimmed = !st.batCaseLive && st.batCase < 0,
                         animate = ui.animEnabled
                     )
                 }

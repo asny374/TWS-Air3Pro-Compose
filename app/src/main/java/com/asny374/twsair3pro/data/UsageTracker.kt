@@ -680,6 +680,13 @@ object UsageTracker {
     fun fmtTime(t: Long): String =
         SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(t))
 
+    fun ancName(mode: Int): String = when (mode) {
+        0 -> "降噪"
+        1 -> "关闭"
+        2 -> "通透"
+        else -> "未知"
+    }
+
     private fun bat(v: Int): String = if (v < 0) "" else v.toString()
 
     private fun csvCell(s: String): String =

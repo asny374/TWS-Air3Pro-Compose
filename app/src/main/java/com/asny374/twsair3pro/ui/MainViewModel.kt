@@ -14,7 +14,6 @@ import com.asny374.twsair3pro.bluetooth.DualDevice
 import com.asny374.twsair3pro.bluetooth.GaiaClient
 import com.asny374.twsair3pro.bluetooth.GaiaResponse
 import com.asny374.twsair3pro.bluetooth.GaiaState
-import com.asny374.twsair3pro.data.HabitTracker
 import com.asny374.twsair3pro.data.RefreshCfg
 import com.asny374.twsair3pro.data.UsageTracker
 import com.asny374.twsair3pro.widget.TwsWidget
@@ -53,7 +52,6 @@ data class MainUiState(
     val findTarget: Int = -1,
     val redactLog: Boolean = true,
     val showSpamLog: Boolean = false,
-    val habitOptionsExpanded: Boolean = false,
     val feedbackText: String = "",
     val feedbackIsError: Boolean = false,
     val logVersion: Int = 0,
@@ -229,7 +227,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(controlSubTab = sub.coerceIn(0, 1)) }
     }
 
-    fun onVersionTappedForDev() {
+    fun onSettingsNavTapped() {
+        setTab(3)
         val cur = _uiState.value
         if (!cur.devMode && !cur.devEntryRevealed) {
             val now = System.currentTimeMillis()
@@ -241,7 +240,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(devEntryRevealed = true) }
                 showFeedback("开发者模式开关已出现", toastToo = true)
             } else if (devTapCount >= 2) {
-                showFeedback("再点 ${5 - devTapCount} 次开启开发者模式入口", toastToo = true)
+                showFeedback("再点 ${5 - devTapCount} 次开启开发者模式开关", toastToo = true)
             }
         }
     }
@@ -902,7 +901,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleRedactLog() = _uiState.update { it.copy(redactLog = !it.redactLog) }
     fun toggleSpamLog() = _uiState.update { it.copy(showSpamLog = !it.showSpamLog) }
-    fun toggleHabitOptions() = _uiState.update { it.copy(habitOptionsExpanded = !it.habitOptionsExpanded) }
 
     fun clearLogs() {
         gaia.clearLog()
