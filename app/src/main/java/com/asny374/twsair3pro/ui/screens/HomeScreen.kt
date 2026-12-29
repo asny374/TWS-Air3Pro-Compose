@@ -32,8 +32,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -43,6 +45,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.asny374.twsair3pro.R
 import com.asny374.twsair3pro.bluetooth.GaiaState
 import com.asny374.twsair3pro.data.PrivacyMask
@@ -52,6 +57,27 @@ import com.asny374.twsair3pro.ui.MainViewModel
 import com.asny374.twsair3pro.ui.components.BatteryArcGauge
 import com.asny374.twsair3pro.ui.components.SectionCard
 import com.asny374.twsair3pro.ui.components.StatusPulseDot
+import kotlinx.coroutines.delay
+
+@Composable
+private fun rememberRxFresh(st: GaiaState): Boolean {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val fresh = remember(st.usable, st.lastRxAt, st.lastProbeAt) { mutableStateOf(st.isRxFresh()) }
+    if (st.usable) {
+        // 仅在首页可见时等待本次过期；新收包会取消旧计时，无需轮询或发送额外指令。
+        LaunchedEffect(lifecycle, fresh) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                val remaining = st.rxFreshForMs(System.currentTimeMillis())
+                fresh.value = remaining > 0L
+                if (remaining > 0L) {
+                    delay(remaining)
+                    fresh.value = false
+                }
+            }
+        }
+    }
+    return fresh.value
+}
 
 @SuppressLint("MissingPermission")
 @Composable
@@ -286,7 +312,7 @@ fun HomeScreen(
         }
 
         // ==================== 已连接：Hero 视觉电量仪表主卡 ====================
-        val rxFresh = st.isRxFresh()
+        val rxFresh = rememberRxFresh(st)
         val stale = !st.usable || st.cachedBat || !rxFresh
         val total = if (st.batL >= 0 && st.batR >= 0) minOf(st.batL, st.batR) else maxOf(st.batL, st.batR)
         val predMins = if (!stale) {

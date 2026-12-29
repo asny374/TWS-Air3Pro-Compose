@@ -41,7 +41,6 @@ class TwsWidget : AppWidgetProvider() {
             scheduled = false
             refreshPending = false
             refreshNow(ctx)
-            scheduleNext(ctx)
         }
 
         @Synchronized
@@ -51,14 +50,7 @@ class TwsWidget : AppWidgetProvider() {
             val app = ctx.applicationContext
             val run = Runnable {
                 scheduled = false
-                try {
-                    val mgr = AppWidgetManager.getInstance(app)
-                    if (mgr.getAppWidgetIds(ComponentName(app, TwsWidget::class.java)).isEmpty()) return@Runnable
-                } catch (_: Exception) {
-                    return@Runnable
-                }
                 refreshNow(app)
-                scheduleNext(app)
             }
             scheduledRun = run
             val periodSec = RefreshCfg.widgetSec(ctx).toLong()
@@ -90,6 +82,8 @@ class TwsWidget : AppWidgetProvider() {
                 val mgr = AppWidgetManager.getInstance(ctx)
                 val ids = mgr.getAppWidgetIds(ComponentName(ctx, TwsWidget::class.java))
                 if (ids.isEmpty()) return
+                // 进程重建后，首次状态推送也能恢复定时刷新，无需等待系统 onUpdate。
+                scheduleNext(ctx)
                 val v = buildViews(ctx)
                 for (id in ids) mgr.updateAppWidget(id, v)
             } catch (_: Exception) {
@@ -115,8 +109,8 @@ class TwsWidget : AppWidgetProvider() {
             if (g != null) {
                 val st = g.st
                 connected = st.usable
-                rxFresh = st.isRxFresh()
-                status = st.statusText
+                rxFresh = st.isRxFresh(background = !g.isAppForeground())
+                status = if (st.connected && st.handshakeOk && !st.linkAlive) "链路无响应" else st.statusText
                 batL = st.batL
                 batR = st.batR
                 batCase = st.batCase
@@ -124,7 +118,7 @@ class TwsWidget : AppWidgetProvider() {
                 ancLevel = st.ancLevel
                 cached = st.cachedBat || !connected || !rxFresh
                 caseLive = st.batCaseLive && connected && rxFresh
-                liveAnc = connected && st.ancConfirmedAt > 0L && st.ancConfirmedAt >= st.handshakeAt
+                liveAnc = rxFresh && st.ancConfirmedAt > 0L && st.ancConfirmedAt >= st.handshakeAt
                 ancHint = st.widgetAncHint
             } else {
                 connected = false
@@ -290,6 +284,7 @@ class TwsWidget : AppWidgetProvider() {
         options: Bundle
     ) {
         mgr.updateAppWidget(id, buildViews(ctx))
+        scheduleNext(ctx)
     }
 
     override fun onReceive(ctx: Context, intent: Intent) {
