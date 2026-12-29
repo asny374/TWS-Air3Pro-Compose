@@ -14,6 +14,12 @@ internal object PrivacyMask {
     private val DASH_MAC_REGEX = Regex("(?i)([0-9A-F]{2}-){5}[0-9A-F]{2}")
     private val COMPACT_MAC_REGEX = Regex("(?i)\\b[0-9A-F]{12}\\b")
     private val FRAME_HEX_REGEX = Regex("(?i)FF 0[34]( [0-9A-F]{2}){6,}")
+    private val SHORT_HEX_NAME = Regex("(?i)[0-9a-f]{1,8}")
+    private val DEVICE_NAME_FIELD = Regex(
+        """(?i)((?:(?:\b(?:device_?name|name|device)\b["']?|设备名称?|蓝牙名称|设备)[ \t]*[:：=][ \t]*|""" +
+            """(?:双连设备|设备名称?|已连上)[ \t]+(?:[0-9a-f*:-]{17}[ \t]+)?|已切换到|已断开)["'「]?)""" +
+            """([^\s"'」,，。:：;；}\])]+)"""
+    )
     private val JSON_548_SENSITIVE_KV = Regex(
         "(?i)\"(sn|mac|bt|addr|address|device|name|uid|imei|meid)\"\\s*:\\s*\"[^\"]*\""
     )
@@ -59,7 +65,17 @@ internal object PrivacyMask {
         extraSns: List<String> = emptyList()
     ): String {
         if (raw.isEmpty()) return raw
-        var t = raw
+        // 先屏蔽敏感帧，防止设备名恰好包含 cmd 或帧头时破坏匹配。
+        var t = raw.lines().joinToString("\n") { line ->
+            var cur = line
+            if (SENSITIVE_CMD_MARKERS.any { cur.contains(it) }) {
+                cur = cur.replace(FRAME_HEX_REGEX, "***REDACTED_FRAME***")
+            }
+            if (cur.contains("548 JSON")) {
+                cur = cur.replace(JSON_548_SENSITIVE_KV, "\"$1\":\"***\"")
+            }
+            cur
+        }
         t = t.replace(COLON_MAC_REGEX, "**:**:**:**:**:**")
         t = t.replace(DASH_MAC_REGEX, "**-**-**-**-**-**")
         t = t.replace(COMPACT_MAC_REGEX, "***MAC***")
@@ -81,8 +97,17 @@ internal object PrivacyMask {
             dualDevices.forEach { if (it.name.isNotBlank()) add(it.name) }
             extraNames.forEach { if (it.isNotBlank()) add(it) }
         }.sortedByDescending { it.length }
-        for (name in allNames) {
+        // 短名称只在明确的设备名字段中脱敏，保留指令号、时间戳和普通十六进制数据。
+        val (ambiguous, distinctive) = allNames.partition {
+            it.length < 3 || it.all(Char::isDigit) || SHORT_HEX_NAME.matches(it)
+        }
+        for (name in distinctive) {
             t = t.replace(name, "***DEV***")
+        }
+        if (ambiguous.isNotEmpty()) {
+            t = DEVICE_NAME_FIELD.replace(t) { match ->
+                if (match.groupValues[2] in ambiguous) match.groupValues[1] + "***DEV***" else match.value
+            }
         }
 
         val allSns = buildSet {
@@ -95,16 +120,6 @@ internal object PrivacyMask {
             if (snHex.isNotEmpty()) t = t.replace(snHex, "***SN_HEX***", ignoreCase = true)
         }
 
-        t = t.lines().joinToString("\n") { line ->
-            var cur = line
-            if (SENSITIVE_CMD_MARKERS.any { cur.contains(it) }) {
-                cur = cur.replace(FRAME_HEX_REGEX, "***REDACTED_FRAME***")
-            }
-            if (cur.contains("548 JSON")) {
-                cur = cur.replace(JSON_548_SENSITIVE_KV, "\"$1\":\"***\"")
-            }
-            cur
-        }
         return t
     }
 

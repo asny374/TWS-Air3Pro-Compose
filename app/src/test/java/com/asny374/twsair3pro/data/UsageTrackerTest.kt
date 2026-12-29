@@ -9,6 +9,50 @@ import org.junit.Test
 class UsageTrackerTest {
 
     @Test
+    fun historyAndEstimatesAreIsolatedByNormalizedDeviceAddress() {
+        val a = "aa:bb:cc:dd:ee:ff"
+        val b = "bb:bb:cc:dd:ee:ff"
+        val storage = mutableMapOf<String, String>()
+        for (field in listOf("usageSessions", "usageCharges", "usageCaseSamples")) {
+            storage[UsageTracker.historyKey(field, a)] = field
+            assertEquals(field, storage[UsageTracker.historyKey(field, " " + a.uppercase())])
+            assertFalse(storage.containsKey(UsageTracker.historyKey(field, b)))
+            assertEquals(field, UsageTracker.historyKey(field, "")) // legacy unscoped history
+        }
+        assertEquals(3, storage.size)
+
+        val history = UsageTracker.Session(disMsL = 3_600_000L, dropL = 10)
+        storage[UsageTracker.historyKey("usageSessions", a)] = UsageTracker.enc(history)
+        fun rate(mac: String): Double {
+            val saved = storage[UsageTracker.historyKey("usageSessions", mac)]
+            val sessions = listOfNotNull(saved?.let(UsageTracker::dec))
+            return UsageTracker.computeRatePerHour(sessions, left = true, mode = -1)
+        }
+        assertEquals(10.0, rate(a), 0.01)
+        assertEquals(-1.0, rate(b), 0.01)
+    }
+
+    @Test
+    fun resetRemovesEveryChargeSourceAndPreventsReusingRetainedHistory() {
+        val last = UsageTracker.Session(end = 10_000L, eL = 20, eR = 25)
+        val persisted = mutableMapOf(
+            "usageBaselineEnd" to last.end, "usagePendingChargeFrom" to last.end,
+            "usagePendingCaseFrom" to last.end, "usagePendingChargeL" to 20L,
+            "usagePendingChargeR" to 25L, "usagePendingChargeCase" to 40L
+        )
+        for (k in 0..2) {
+            persisted["usageChgStart$k"] = 5_000L
+            persisted["usageChgFrom$k"] = 10L
+        }
+        assertTrue(UsageTracker.eligibleBaseline(last, persisted.getValue("usageBaselineEnd")))
+        assertFalse(UsageTracker.eligibleBaseline(last, last.end - 1L))
+        UsageTracker.removeBaselines { persisted.remove(it) }
+        assertTrue(persisted.isEmpty())
+        assertFalse(UsageTracker.eligibleBaseline(last, persisted["usageBaselineEnd"] ?: 0L))
+        assertFalse(UsageTracker.eligibleBaseline(null, last.end))
+    }
+
+    @Test
     fun perModeRateUsesDischargingDenominatorNotTotalAncTime() {
         val s = UsageTracker.Session(
             start = 1000L,
