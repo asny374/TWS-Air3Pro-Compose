@@ -4,6 +4,17 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val releaseKeystorePath = System.getenv("KEYSTORE_FILE") ?: ""
+val releaseKeystorePass = System.getenv("KEYSTORE_PASS") ?: ""
+val releaseKeyAlias = System.getenv("KEYSTORE_ALIAS") ?: "twsair3pro"
+val releaseKeyPass = System.getenv("KEY_PASS") ?: releaseKeystorePass
+val releaseKeystoreFile = if (releaseKeystorePath.isNotBlank()) file(releaseKeystorePath) else null
+val hasValidReleaseSigning = releaseKeystoreFile != null &&
+    releaseKeystoreFile.exists() &&
+    releaseKeystorePass.isNotBlank() &&
+    releaseKeyAlias.isNotBlank() &&
+    releaseKeyPass.isNotBlank()
+
 android {
     namespace = "com.asny374.twsair3pro"
     compileSdk = 35
@@ -12,22 +23,17 @@ android {
         applicationId = "com.asny374.twsair3pro"
         minSdk = 31
         targetSdk = 35
-        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 2
-        versionName = System.getenv("VERSION_NAME") ?: "1.0.1"
+        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 3
+        versionName = System.getenv("VERSION_NAME") ?: "1.1.0"
     }
 
     signingConfigs {
         create("release") {
-            val ksPath = System.getenv("KEYSTORE_FILE") ?: "../release.keystore"
-            val ksPass = System.getenv("KEYSTORE_PASS")
-            val ksFile = file(ksPath)
-            if (ksFile.exists() && !ksPass.isNullOrBlank()) {
-                storeFile = ksFile
-                storePassword = ksPass
-                keyAlias = System.getenv("KEYSTORE_ALIAS") ?: "twsair3pro"
-                keyPassword = ksPass
-            } else if (System.getenv("REQUIRE_RELEASE_SIGNING") == "true") {
-                throw GradleException("REQUIRE_RELEASE_SIGNING=true 但缺少有效的 KEYSTORE_FILE / KEYSTORE_PASS")
+            if (hasValidReleaseSigning) {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseKeystorePass
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPass
             }
         }
     }
@@ -40,9 +46,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            val relSigning = signingConfigs.getByName("release")
-            if (relSigning.storeFile != null) {
-                signingConfig = relSigning
+            if (hasValidReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
             }
         }
         debug {
@@ -73,6 +78,20 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+}
+
+// 条目 13：执行任何 Release 打包任务或显式开启 REQUIRE_RELEASE_SIGNING 时，缺失有效签名配置直接报错失败，禁止静默产出未签名 APK
+gradle.taskGraph.whenReady {
+    val buildingRelease = allTasks.any {
+        it.name.equals("assembleRelease", ignoreCase = true) ||
+            it.name.equals("packageRelease", ignoreCase = true) ||
+            it.name.equals("bundleRelease", ignoreCase = true)
+    }
+    if ((buildingRelease || System.getenv("REQUIRE_RELEASE_SIGNING") == "true") && !hasValidReleaseSigning) {
+        throw GradleException(
+            "Release build requires valid signing configuration (KEYSTORE_FILE / KEYSTORE_PASS / KEYSTORE_ALIAS); refusing to produce app-release-unsigned.apk"
+        )
     }
 }
 

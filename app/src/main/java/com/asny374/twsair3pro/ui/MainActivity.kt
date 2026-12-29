@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.asny374.twsair3pro.R
 import com.asny374.twsair3pro.bluetooth.GaiaState
+import com.asny374.twsair3pro.data.PrivacyMask
 import com.asny374.twsair3pro.ui.screens.ControlScreen
 import com.asny374.twsair3pro.ui.screens.HomeScreen
 import com.asny374.twsair3pro.ui.screens.LogScreen
@@ -181,12 +182,33 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 权限已授予时清掉 asked_ 标记，防止日后用户在系统设置撤销后立刻误判为永久拒绝（条目 12）
+        val p = getSharedPreferences("tws", MODE_PRIVATE)
+        val ed = p.edit()
+        var dirty = false
+        if (hasBtPerm() && p.getBoolean("asked_${Manifest.permission.BLUETOOTH_CONNECT}", false)) {
+            ed.remove("asked_${Manifest.permission.BLUETOOTH_CONNECT}")
+            dirty = true
+        }
+        if (Build.VERSION.SDK_INT >= 33 && hasNotifPerm() &&
+            p.getBoolean("asked_${Manifest.permission.POST_NOTIFICATIONS}", false)
+        ) {
+            ed.remove("asked_${Manifest.permission.POST_NOTIFICATIONS}")
+            dirty = true
+        }
+        if (dirty) ed.apply()
+
         permVersion.intValue++
         resumeTick.intValue++
         val enabledNow = vm.adapter()?.isEnabled == true
         btEnabledState.value = enabledNow
+        if (!hasBtPerm()) {
+            // 撤销竞态：后台被系统撤销蓝牙权限时立即断开并停前台服务
+            vm.gaia.onPermissionRevoked()
+            return
+        }
         vm.onForegroundChanged(true)
-        if (enabledNow && hasBtPerm()) {
+        if (enabledNow) {
             vm.autoConnectLast(hasBtPerm = true)
         }
     }
@@ -215,9 +237,11 @@ class MainActivity : ComponentActivity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
     private fun permPermanentlyDenied(perm: String): Boolean =
-        checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED &&
-            getSharedPreferences("tws", MODE_PRIVATE).getBoolean("asked_$perm", false) &&
-            !shouldShowRequestPermissionRationale(perm)
+        PrivacyMask.isPermanentlyDenied(
+            granted = checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED,
+            askedBefore = getSharedPreferences("tws", MODE_PRIVATE).getBoolean("asked_$perm", false),
+            shouldShowRationale = shouldShowRequestPermissionRationale(perm)
+        )
 
     private fun requestBtPermIfNeeded() {
         if (!hasBtPerm() && !permPermanentlyDenied(Manifest.permission.BLUETOOTH_CONNECT)) {

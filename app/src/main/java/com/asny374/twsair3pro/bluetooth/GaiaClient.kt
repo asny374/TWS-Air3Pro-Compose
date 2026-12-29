@@ -1,5 +1,6 @@
 package com.asny374.twsair3pro.bluetooth
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
@@ -10,8 +11,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
+import com.asny374.twsair3pro.data.PrivacyMask
 import com.asny374.twsair3pro.data.RefreshCfg
 import com.asny374.twsair3pro.data.UsageTracker
 import com.asny374.twsair3pro.widget.TwsWidget
@@ -547,7 +550,44 @@ class GaiaClient private constructor(context: Context) {
         false
     }
 
+    fun hasBtConnectPermission(): Boolean =
+        ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+
+    /** 权限在运行中被系统设置撤销时立即收敛状态，停前台服务且不消耗重连预算（条目 12）。 */
+    fun onPermissionRevoked() {
+        val wasActive: Boolean
+        synchronized(this) {
+            wasActive = st.connected || st.connecting || st.reconnecting
+            reconnectGen.incrementAndGet()
+            closeSocketsLocked()
+            _state.update {
+                it.copy(
+                    connected = false,
+                    connecting = false,
+                    reconnecting = false,
+                    handshakeOk = false,
+                    linkAlive = false,
+                    batCaseLive = false,
+                    chargeBits = 0,
+                    findState = -1,
+                    wearRaw = -1,
+                    ancConfirmedAt = 0L,
+                    cachedBat = it.batL >= 0 || it.batR >= 0 || it.batCase >= 0,
+                    statusText = "缺少蓝牙权限，请重新授权"
+                )
+            }
+        }
+        if (wasActive) UsageTracker.onDisconnect(ctx, "蓝牙权限被撤销")
+        stopForegroundService()
+        log("检测到蓝牙权限被撤销，已安全停止连接与保活服务")
+        notifyWidget()
+    }
+
     fun restoreAfterProcessRestart(why: String): Boolean {
+        if (!hasBtConnectPermission()) {
+            onPermissionRevoked()
+            return false
+        }
         if (!isBluetoothEnabled() || isManualDisconnect() || st.connected || st.connecting || st.reconnecting) return false
         val dev: BluetoothDevice
         synchronized(this) {
@@ -576,6 +616,10 @@ class GaiaClient private constructor(context: Context) {
     }
 
     fun onForegroundResume() {
+        if (!hasBtConnectPermission()) {
+            onPermissionRevoked()
+            return
+        }
         if (!isBluetoothEnabled()) return
         val dev: BluetoothDevice
         synchronized(this) {
@@ -700,6 +744,10 @@ class GaiaClient private constructor(context: Context) {
             return
         }
         if (!shouldHandleAclDevice(targetMac, lastMac(), mac)) return
+        if (!hasBtConnectPermission()) {
+            onPermissionRevoked()
+            return
+        }
         if (BluetoothDevice.ACTION_ACL_CONNECTED == i.action) {
             aclConnected = true
             val now = System.currentTimeMillis()
@@ -913,6 +961,10 @@ class GaiaClient private constructor(context: Context) {
         versionNegotiator.versionFor(cmd, framePolicy())
 
     fun connect(dev: BluetoothDevice, byUser: Boolean = true) {
+        if (!hasBtConnectPermission()) {
+            onPermissionRevoked()
+            return
+        }
         val gen: Int
         val switchedDevice: Boolean
         synchronized(this) {
@@ -1785,7 +1837,7 @@ class GaiaClient private constructor(context: Context) {
             332 -> sendForce(588)
             585 -> parseDualLocked(p)
             587 -> {
-                val mac = macStr(p, 1)
+                val mac = PrivacyMask.maskMac(macStr(p, 1))
                 val ok = u(p, 7)
                 _state.update {
                     it.copy(lastEvent = "双连接结果 $mac ${if (ok == 1) "成功" else "失败/状态$ok"}")

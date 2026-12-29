@@ -61,8 +61,9 @@ object UsageTracker {
         var dropL: Int = 0,
         var dropR: Int = 0,
         var reason: String = "",
-        val disAncMsL: LongArray = LongArray(3), // 各降噪档真实放电时长（排除充电/缺耳）
+        val disAncMsL: LongArray = LongArray(3), // 各降噪档真实放电时长（排除充电/缺耳/未知/跨档）
         val disAncMsR: LongArray = LongArray(3),
+        var eCaseAt: Long = 0L, // 最后一次有效实时盒电量时间戳（防陈旧盒电量误算充电）
         var segStart: Long = 0L,
         var ancSegStart: Long = 0L,
         var ancSegMode: Int = -1,
@@ -106,9 +107,17 @@ object UsageTracker {
     private var cur: Session? = null
     private var curLoaded = false
     private var lastSaveCurAt = 0L
+    private var lastSaveCaseSamplesAt = 0L
+    private var caseSamplesDirty = false
     private var cachedSessions: MutableList<Session>? = null
     private var cachedCharges: MutableList<Charge>? = null
     private var cachedCaseSamples: MutableList<LongArray>? = null
+
+    internal const val CASE_BASELINE_FRESH_MS = 30 * 60 * 1000L
+
+    /** 仅当断连前 30 分钟内读到过实时盒电量时，才允许将其作为下次盒充电推断基线（条目 11）。 */
+    internal fun shouldUseCaseBaseline(eCase: Int, eCaseAt: Long, sessionEnd: Long): Boolean =
+        eCase in 0..100 && eCaseAt > 0L && sessionEnd >= eCaseAt && (sessionEnd - eCaseAt) <= CASE_BASELINE_FRESH_MS
 
     internal fun enc(s: Session): String = buildString {
         append(s.start).append(',').append(s.end).append(',').append(s.activeMs)
@@ -122,6 +131,7 @@ object UsageTracker {
             .append(',').append(s.reason.replace(',', ' ').replace('\n', ' '))
         for (i in 0..2) append(',').append(s.disAncMsL[i])
         for (i in 0..2) append(',').append(s.disAncMsR[i])
+        append(',').append(s.eCaseAt)
     }
 
     internal fun dec(line: String): Session? = try {
@@ -145,7 +155,8 @@ object UsageTracker {
             dropR = p[21].toInt(),
             reason = if (p.size > 22) p[22] else "",
             disAncMsL = if (p.size >= 29) longArrayOf(p[23].toLong(), p[24].toLong(), p[25].toLong()) else LongArray(3),
-            disAncMsR = if (p.size >= 29) longArrayOf(p[26].toLong(), p[27].toLong(), p[28].toLong()) else LongArray(3)
+            disAncMsR = if (p.size >= 29) longArrayOf(p[26].toLong(), p[27].toLong(), p[28].toLong()) else LongArray(3),
+            eCaseAt = if (p.size >= 30) p[29].trim().toLongOrNull() ?: 0L else 0L
         )
     } catch (_: Exception) {
         null
@@ -247,6 +258,18 @@ object UsageTracker {
         val cutoff = now - KEEP_MS
         val keep = list.filter { it[0] >= cutoff }.takeLast(MAX_SAMPLES)
         cachedCaseSamples = keep.toMutableList()
+        caseSamplesDirty = true
+        // 写入节流：最多 60s 落盘一次，断连时强制落盘（条目 11）
+        if (now - lastSaveCaseSamplesAt >= 60_000L) {
+            flushCaseSamples(c, now)
+        }
+    }
+
+    private fun flushCaseSamples(c: Context, now: Long) {
+        if (!caseSamplesDirty) return
+        val keep = cachedCaseSamples ?: return
+        caseSamplesDirty = false
+        lastSaveCaseSamplesAt = now
         prefs(c).edit().putString("usageCaseSamples", keep.joinToString("\n") { "${it[0]},${it[1]}" }).apply()
     }
 
@@ -336,13 +359,19 @@ object UsageTracker {
     }
 
     private fun inferCharge(c: Context, last: Session) {
-        prefs(c).edit()
+        val ed = prefs(c).edit()
             .putLong("usagePendingChargeFrom", last.end)
-            .putLong("usagePendingCaseFrom", last.end)
             .putInt("usagePendingChargeL", last.eL)
             .putInt("usagePendingChargeR", last.eR)
-            .putInt("usagePendingChargeCase", last.eCase)
-            .apply()
+        if (shouldUseCaseBaseline(last.eCase, last.eCaseAt, last.end)) {
+            ed.putLong("usagePendingCaseFrom", last.eCaseAt)
+                .putInt("usagePendingChargeCase", last.eCase)
+        } else {
+            // 拒绝陈旧盒电量作为下次充电记录基线（条目 11）
+            ed.remove("usagePendingCaseFrom")
+                .remove("usagePendingChargeCase")
+        }
+        ed.apply()
     }
 
     @Synchronized
@@ -379,13 +408,15 @@ object UsageTracker {
         val now = System.currentTimeMillis()
         if (caseLive && caseBat >= 0) addCaseSample(c, now, caseBat)
         val s = cur ?: return
-        val batChanged = l != s.lastL || r != s.lastR || chargeBits != s.lastChargeBits
         if (s.sL < 0 && l >= 0) s.sL = l
         if (s.sR < 0 && r >= 0) s.sR = r
         if (s.sCase < 0 && caseLive && caseBat >= 0) s.sCase = caseBat
         if (l >= 0) s.eL = l
         if (r >= 0) s.eR = r
-        if (caseLive && caseBat >= 0) s.eCase = caseBat
+        if (caseLive && caseBat >= 0) {
+            s.eCase = caseBat
+            s.eCaseAt = now
+        }
         if (s.ancSegMode < 0 && noiseMode in 0..2) {
             s.ancSegMode = noiseMode
             s.ancSegStart = now
@@ -393,31 +424,34 @@ object UsageTracker {
         settlePendingCharge(c, l, r, caseBat, caseLive, now)
         if (s.lastBatAt > 0L && now > s.lastBatAt && now - s.lastBatAt <= 10 * 60 * 1000L) {
             val dt = now - s.lastBatAt
+            // 仅当整段间隔处于单一已知降噪档位（无跨档切换且非未知档）才计入分档分母，杜绝未知/跨档污染
+            val pureAncMode = s.ancSegMode in 0..2 && s.ancSegStart <= s.lastBatAt
             if (l >= 0 && s.lastL >= 0 && (chargeBits and 1) == 0 && (s.lastChargeBits and 1) == 0) {
                 s.disMsL += dt
-                if (s.ancSegMode in 0..2) s.disAncMsL[s.ancSegMode] += dt
+                if (pureAncMode) s.disAncMsL[s.ancSegMode] += dt
                 val d = s.lastL - l
                 if (d in 1..20) {
                     s.dropL += d
-                    if (s.ancSegMode in 0..2) s.dropAncL[s.ancSegMode] += d
+                    if (pureAncMode) s.dropAncL[s.ancSegMode] += d
                 }
             }
             if (r >= 0 && s.lastR >= 0 && (chargeBits and 2) == 0 && (s.lastChargeBits and 2) == 0) {
                 s.disMsR += dt
-                if (s.ancSegMode in 0..2) s.disAncMsR[s.ancSegMode] += dt
+                if (pureAncMode) s.disAncMsR[s.ancSegMode] += dt
                 val d = s.lastR - r
                 if (d in 1..20) {
                     s.dropR += d
-                    if (s.ancSegMode in 0..2) s.dropAncR[s.ancSegMode] += d
+                    if (pureAncMode) s.dropAncR[s.ancSegMode] += d
                 }
             }
         }
-        trackChargeBits(c, chargeBits, l, r, if (caseLive) caseBat else -1, now)
+        trackChargeBits(c, chargeBits, l, r, if (caseLive) caseBat else -1, caseLive, now)
         s.lastL = l
         s.lastR = r
         s.lastBatAt = now
         s.lastChargeBits = chargeBits
-        saveCur(c, force = batChanged)
+        // 正常电量帧严格节流落盘（>=30s 一次），不在每帧写 SharedPreferences
+        saveCur(c, force = false)
         maybeLowRemind(c, l, r, chargeBits, noiseMode, now)
     }
 
@@ -431,10 +465,16 @@ object UsageTracker {
     ) {
         val p = prefs(c)
         val fromEar = p.getLong("usagePendingChargeFrom", 0L)
-        if (fromEar > 0L && (l >= 0 || r >= 0)) {
+        val fromCase = p.getLong("usagePendingCaseFrom", 0L)
+        val clearEar = fromEar > 0L && (l >= 0 || r >= 0)
+        val clearCase = fromCase > 0L && caseLive && caseBat >= 0
+        if (!clearEar && !clearCase) return
+
+        val ed = p.edit()
+        if (clearEar) {
             val pL = p.getInt("usagePendingChargeL", -1)
             val pR = p.getInt("usagePendingChargeR", -1)
-            p.edit().remove("usagePendingChargeFrom").apply()
+            ed.remove("usagePendingChargeFrom")
             val gainL = if (l >= 0 && pL >= 0) l - pL else 0
             val gainR = if (r >= 0 && pR >= 0) r - pR else 0
             if (gainL >= 3 || gainR >= 3) {
@@ -453,10 +493,9 @@ object UsageTracker {
                 )
             }
         }
-        val fromCase = p.getLong("usagePendingCaseFrom", 0L)
-        if (fromCase > 0L && caseLive && caseBat >= 0) {
+        if (clearCase) {
             val pCase = p.getInt("usagePendingChargeCase", -1)
-            p.edit().remove("usagePendingCaseFrom").apply()
+            ed.remove("usagePendingCaseFrom").remove("usagePendingChargeCase")
             if (pCase >= 0 && caseBat - pCase >= 5) {
                 addCharge(
                     c,
@@ -471,35 +510,42 @@ object UsageTracker {
                 )
             }
         }
+        ed.apply()
     }
 
-    private fun trackChargeBits(c: Context, bits: Int, l: Int, r: Int, caseBat: Int, now: Long) {
+    private fun trackChargeBits(c: Context, bits: Int, l: Int, r: Int, caseBat: Int, caseLive: Boolean, now: Long) {
         val prev = cur?.lastChargeBits ?: 0
         val names = arrayOf("左耳", "右耳", "充电盒")
         val bats = intArrayOf(l, r, caseBat)
         val p = prefs(c)
+        var ed: SharedPreferences.Editor? = null
         for (k in 0..2) {
+            if (k == 2 && !caseLive) continue // 盒电量非实时（耳机离盒）时不结算或新建盒充电记录
             val was = (prev and (1 shl k)) != 0
             val isChg = (bits and (1 shl k)) != 0
             val key = "usageChgStart$k"
             val keyFrom = "usageChgFrom$k"
             if (isChg && !was && bats[k] >= 0) {
-                p.edit().putLong(key, now).putInt(keyFrom, bats[k]).apply()
+                if (ed == null) ed = p.edit()
+                ed.putLong(key, now).putInt(keyFrom, bats[k])
             } else if (!isChg && was) {
                 val st = p.getLong(key, 0L)
                 val from = p.getInt(keyFrom, -1)
-                p.edit().remove(key).remove(keyFrom).apply()
+                if (ed == null) ed = p.edit()
+                ed.remove(key).remove(keyFrom)
                 if (st > 0L && bats[k] >= 0 && from >= 0 && bats[k] > from) {
                     addCharge(c, Charge(st, now, from, bats[k], names[k], inferred = false))
                 }
             }
         }
+        ed?.apply()
     }
 
     @Synchronized
     fun onDisconnect(c: Context, reason: String?) {
-        val s = cur ?: return
         val now = System.currentTimeMillis()
+        flushCaseSamples(c, now)
+        val s = cur ?: return
         closeAncSeg(now)
         s.activeMs += (now - s.segStart).coerceAtLeast(0L)
         s.end = now

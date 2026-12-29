@@ -15,6 +15,7 @@ import com.asny374.twsair3pro.bluetooth.GaiaClient
 import com.asny374.twsair3pro.bluetooth.GaiaResponse
 import com.asny374.twsair3pro.bluetooth.GaiaSendFailure
 import com.asny374.twsair3pro.bluetooth.GaiaState
+import com.asny374.twsair3pro.data.PrivacyMask
 import com.asny374.twsair3pro.data.RefreshCfg
 import com.asny374.twsair3pro.data.UsageTracker
 import com.asny374.twsair3pro.widget.TwsWidget
@@ -1103,44 +1104,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun isSpamLog(line: String): Boolean =
         line.contains("cmd=548") || line.contains("548 JSON") || line.contains("(使用数据)")
 
+    fun redactDisplayLine(line: String): String {
+        if (!_uiState.value.redactLog) return line
+        val st = gaia.st
+        return PrivacyMask.redactLogText(
+            raw = line,
+            deviceName = st.deviceName,
+            deviceMac = st.deviceMac,
+            localMac = st.localMac,
+            sn = st.sn,
+            dualDevices = st.dualDevices
+        )
+    }
+
     fun exportLogText(): String {
         var t = gaia.logText()
         if (t.length > 200_000) t = t.substring(t.length - 200_000)
         if (!_uiState.value.redactLog) return t
         val st = gaia.st
-        t = t.replace(Regex("(?i)([0-9A-F]{2}:){5}[0-9A-F]{2}"), "**:**:**:**:**:**")
-        t = t.replace(Regex("(?i)\\b[0-9A-F]{12}\\b"), "***MAC***")
-        // 精确脱敏含本机/双连设备 6 字节 MAC 的十六进制空格序列，不误伤普通电量/降噪帧
-        val hexMacs = buildList {
-            if (st.deviceMac.isNotEmpty()) add(st.deviceMac.replace(":", " "))
-            if (st.localMac.isNotEmpty()) add(st.localMac.replace(":", " "))
-            st.dualDevices.forEach { if (it.mac.isNotEmpty()) add(it.mac.replace(":", " ")) }
-        }
-        for (hm in hexMacs) {
-            t = t.replace(hm, "** ** ** ** ** **", ignoreCase = true)
-        }
-        if (st.deviceName.isNotEmpty()) t = t.replace(st.deviceName, "***DEV***")
-        for (d in st.dualDevices) if (d.name.isNotEmpty()) t = t.replace(d.name, "***DEV***")
-        if (st.sn.isNotEmpty()) {
-            t = t.replace(st.sn, "***SN***")
-            // 同步脱敏 533 原始帧里的 SN ASCII 十六进制序列
-            val snHex = GaiaClient.hex(st.sn.toByteArray(Charsets.US_ASCII))
-            if (snHex.isNotEmpty()) t = t.replace(snHex, "***SN_HEX***", ignoreCase = true)
-        }
-        // 脱敏 533 / 608 / 585 / 587 / 330 / 332 / 333 含敏感载荷的整帧十六进制
-        t = t.lines().joinToString("\n") { line ->
-            val sensitive = line.contains("cmd=533") || line.contains("cmd=33301") ||
-                line.contains("cmd=608") || line.contains("cmd=33376") ||
-                line.contains("cmd=585") || line.contains("cmd=33353") ||
-                line.contains("cmd=330") || line.contains("cmd=332") || line.contains("cmd=333")
-            if (sensitive) {
-                line.replace(Regex("(?i)FF 0[34]( [0-9A-F]{2}){6,}"), "***REDACTED_FRAME***")
-            } else line
-        }
-        if (st.deviceMac.isNotEmpty()) t = t.replace(st.deviceMac, "***MAC***")
-        if (st.localMac.isNotEmpty()) t = t.replace(st.localMac, "***MAC***")
-        for (d in st.dualDevices) if (d.mac.isNotEmpty()) t = t.replace(d.mac, "***MAC***")
-        return t
+        return PrivacyMask.redactLogText(
+            raw = t,
+            deviceName = st.deviceName,
+            deviceMac = st.deviceMac,
+            localMac = st.localMac,
+            sn = st.sn,
+            dualDevices = st.dualDevices
+        )
     }
 
     // ---- 待确认操作管理 ----

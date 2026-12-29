@@ -144,7 +144,13 @@ fun SettingsScreen(
                 label = "前台服务保连接",
                 value = if (ui.fgService) 1 else 0,
                 onToggle = { v ->
-                    if (v == 1 && !hasNotifPerm) onRequestPerms()
+                    if (v == 1 && !hasNotifPerm) {
+                        if (notifPermanentlyDenied) {
+                            vm.showFeedback("通知权限已被拒绝，请点下方「去设置」开启通知以显示保活状态", toastToo = true)
+                        } else {
+                            onRequestPerms()
+                        }
+                    }
                     vm.setFgService(v == 1)
                 }
             )

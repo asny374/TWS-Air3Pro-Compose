@@ -1,7 +1,9 @@
 package com.asny374.twsair3pro.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UsageTrackerTest {
@@ -25,7 +27,6 @@ class UsageTrackerTest {
 
     @Test
     fun sessionRateDoesNotMixLeftDurationWithRightDrop() {
-        // 左耳用 2 小时掉 10% (5%/h)，右耳用 30 分钟掉 10% (20%/h) => sessionRate 应取 20%/h 而非 10%/2h=5%/h
         val s = UsageTracker.Session(
             disMsL = 7_200_000L,
             dropL = 10,
@@ -36,7 +37,19 @@ class UsageTrackerTest {
     }
 
     @Test
-    fun encodeDecodePreservesPerModeDischargingTimesAndSupportsLegacyLines() {
+    fun staleCaseBatteryBaselineIsRejectedForInferredCharge() {
+        val end = 10_000_000L
+        // 断连前 10 分钟刚读到实时盒电量 -> 允许作为基线
+        assertTrue(UsageTracker.shouldUseCaseBaseline(40, end - 10 * 60_000L, end))
+        // 断连前 45 分钟的陈旧盒电量 -> 拒绝，防止误算充电记录
+        assertFalse(UsageTracker.shouldUseCaseBaseline(40, end - 45 * 60_000L, end))
+        // 无时间戳或无效电量 -> 拒绝
+        assertFalse(UsageTracker.shouldUseCaseBaseline(40, 0L, end))
+        assertFalse(UsageTracker.shouldUseCaseBaseline(-1, end - 1000L, end))
+    }
+
+    @Test
+    fun encodeDecodePreservesDischargingTimesAndCaseTimestampAndSupportsLegacy() {
         val s = UsageTracker.Session(
             start = 100L,
             end = 200L,
@@ -50,18 +63,26 @@ class UsageTrackerTest {
             dropL = 6, dropR = 6,
             reason = "手动断开",
             disAncMsL = longArrayOf(1100L, 1200L, 1300L),
-            disAncMsR = longArrayOf(2100L, 2200L, 2300L)
+            disAncMsR = longArrayOf(2100L, 2200L, 2300L),
+            eCaseAt = 180L
         )
         val decoded = UsageTracker.dec(UsageTracker.enc(s))
         assertNotNull(decoded)
         assertEquals(1100L, decoded!!.disAncMsL[0])
         assertEquals(2300L, decoded.disAncMsR[2])
+        assertEquals(180L, decoded.eCaseAt)
 
-        // 兼容旧版 23 列格式
-        val legacyLine = "100,200,100,90,88,70,80,78,65,1000,2000,3000,3,2,1,4,1,1,5000,6000,6,6,手动断开"
-        val legacy = UsageTracker.dec(legacyLine)
-        assertNotNull(legacy)
-        assertEquals(5000L, legacy!!.disMsL)
-        assertEquals(0L, legacy.disAncMsL[0])
+        // 兼容旧版 23 列格式与 29 列格式
+        val legacy23 = "100,200,100,90,88,70,80,78,65,1000,2000,3000,3,2,1,4,1,1,5000,6000,6,6,手动断开"
+        val d23 = UsageTracker.dec(legacy23)
+        assertNotNull(d23)
+        assertEquals(5000L, d23!!.disMsL)
+        assertEquals(0L, d23.eCaseAt)
+
+        val legacy29 = "$legacy23,10,20,30,40,50,60"
+        val d29 = UsageTracker.dec(legacy29)
+        assertNotNull(d29)
+        assertEquals(60L, d29!!.disAncMsR[2])
+        assertEquals(0L, d29.eCaseAt)
     }
 }

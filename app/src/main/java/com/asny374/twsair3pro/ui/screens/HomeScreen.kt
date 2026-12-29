@@ -45,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.asny374.twsair3pro.R
 import com.asny374.twsair3pro.bluetooth.GaiaState
+import com.asny374.twsair3pro.data.PrivacyMask
 import com.asny374.twsair3pro.data.UsageTracker
 import com.asny374.twsair3pro.ui.MainUiState
 import com.asny374.twsair3pro.ui.MainViewModel
@@ -263,7 +264,7 @@ fun HomeScreen(
                 }
 
                 for (dev in bonded) {
-                    val name = safeDeviceName(dev).ifEmpty { dev.address }
+                    val name = safeDeviceName(dev).ifEmpty { PrivacyMask.maskMac(dev.address) }
                     val isLast = dev.address.equals(lastMac, ignoreCase = true)
                     val isTargetConnecting = st.connecting && dev.address.equals(st.deviceMac, true)
                     DeviceRow(name, isLast = isLast, connecting = isTargetConnecting) {

@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.asny374.twsair3pro.bluetooth.DualDevice
 import com.asny374.twsair3pro.bluetooth.GaiaState
+import com.asny374.twsair3pro.data.PrivacyMask
 import com.asny374.twsair3pro.ui.MainUiState
 import com.asny374.twsair3pro.ui.MainViewModel
 import com.asny374.twsair3pro.ui.components.ConfirmActionDialog
@@ -308,7 +309,7 @@ fun ControlScreen(
                         else -> "状态未知"
                     }
                     Text(dev.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                    Text("${dev.mac} · $stateTxt", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("${PrivacyMask.maskMac(dev.mac)} · $stateTxt", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(6.dp))
                     val compactPad = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
                     FlowRow(
@@ -357,10 +358,10 @@ fun ControlScreen(
                         Text("项目 / 平台：${st.project.ifEmpty { "-" }} / ${st.platform.ifEmpty { "-" }}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (st.sn.isNotEmpty()) {
-                        Text("序列号 SN：${st.sn}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("序列号 SN：${PrivacyMask.maskSn(st.sn)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (st.localMac.isNotEmpty()) {
-                        Text("本机地址：${st.localMac}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("本机地址：${PrivacyMask.maskMac(st.localMac)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     if (st.caps.isNotEmpty()) {
                         Text("能力表：${st.caps}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -86,11 +86,12 @@ fun LogScreen(
         )
     }
 
-    val lines = remember(ui.logVersion, ui.showSpamLog) {
+    val lines = remember(ui.logVersion, ui.showSpamLog, ui.redactLog) {
         vm.gaia.logText()
             .split("\n")
             .takeLast(300)
             .filter { it.isNotEmpty() && (ui.showSpamLog || !vm.isSpamLog(it)) }
+            .map { vm.redactDisplayLine(it) }
     }
 
     LaunchedEffect(lines.size, autoScroll) {

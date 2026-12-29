@@ -28,17 +28,49 @@ jobs:
       - name: Run Unit Tests & Lint
         run: ./gradlew testDebugUnitTest lintDebug --stacktrace
 
-      - name: Build Debug & Release APKs
-        run: ./gradlew assembleDebug assembleRelease --stacktrace
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --stacktrace
 
-      - name: Upload Debug APK (Installable)
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: tws-air3pro-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Upload Release APK (Unsigned unless keystore secret provided)
+      - name: Decode Release Keystore (Fail Fast If Missing)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASS" ]; then
+            echo "::error::Missing KEYSTORE_BASE64 or KEYSTORE_PASS secret; refusing to build unsigned release APK."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          test -s "$RUNNER_TEMP/release.jks"
+
+      - name: Build Signed Release APK
+        env:
+          REQUIRE_RELEASE_SIGNING: "true"
+          KEYSTORE_FILE: ${{ runner.temp }}/release.jks
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEYSTORE_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Verify Release APK Signature
+        run: |
+          if ls app/build/outputs/apk/release/*unsigned*.apk 1>/dev/null 2>&1; then
+            echo "::error::Found unsigned release APK!"
+            exit 1
+          fi
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          test -f "$RELEASE_APK"
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --verbose "$RELEASE_APK"
+
+      - name: Upload Signed Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: tws-air3pro-release-unsigned-apk
-          path: app/build/outputs/apk/release/*.apk
+          name: tws-air3pro-release-signed-apk
+          path: app/build/outputs/apk/release/app-release.apk
