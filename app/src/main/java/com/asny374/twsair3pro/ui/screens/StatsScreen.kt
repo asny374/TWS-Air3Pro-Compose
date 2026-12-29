@@ -33,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.asny374.twsair3pro.bluetooth.GaiaState
+import com.asny374.twsair3pro.data.ExportValidator
 import com.asny374.twsair3pro.data.UsageTracker
 import com.asny374.twsair3pro.ui.MainUiState
 import com.asny374.twsair3pro.ui.MainViewModel
@@ -255,17 +256,49 @@ fun StatsScreen(
                 FilledTonalButton(
                     onClick = {
                         val csv = UsageTracker.exportCsv(ctx)
-                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("使用记录CSV", csv))
-                        val share = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, csv.take(60_000))
+                        var copied = false
+                        var copyErr: String? = null
+                        when (val clipCheck = ExportValidator.validateForClipboard(csv, "暂无统计记录")) {
+                            is ExportValidator.CheckResult.Fail -> copyErr = clipCheck.message
+                            is ExportValidator.CheckResult.Ok -> {
+                                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                if (cm == null) {
+                                    copyErr = "剪贴板不可用"
+                                } else {
+                                    try {
+                                        cm.setPrimaryClip(ClipData.newPlainText("使用记录CSV", clipCheck.text))
+                                        copied = true
+                                    } catch (_: RuntimeException) {
+                                        copyErr = "剪贴板写入超限或失败"
+                                    }
+                                }
+                            }
                         }
-                        try {
-                            ctx.startActivity(Intent.createChooser(share, "分享使用记录 CSV"))
-                            vm.showFeedback(if (cm != null) "CSV 已复制，可分享" else "已打开分享", toastToo = true)
-                        } catch (_: Exception) {
-                            vm.showFeedback(if (cm != null) "CSV 已复制到剪贴板" else "导出失败：无可用剪贴板或分享应用", toastToo = true)
+                        when (val shareCheck = ExportValidator.validateForShare(csv, "暂无统计记录")) {
+                            is ExportValidator.CheckResult.Fail -> {
+                                vm.showFeedback(
+                                    if (copied) "CSV 已复制，但${shareCheck.message}" else shareCheck.message,
+                                    toastToo = true
+                                )
+                            }
+                            is ExportValidator.CheckResult.Ok -> {
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, shareCheck.text)
+                                }
+                                try {
+                                    ctx.startActivity(Intent.createChooser(share, "分享使用记录 CSV"))
+                                    vm.showFeedback(
+                                        if (copied) "CSV 已复制，可分享" else "已打开分享（复制失败：${copyErr ?: "未知"}）",
+                                        toastToo = true
+                                    )
+                                } catch (_: Exception) {
+                                    vm.showFeedback(
+                                        if (copied) "CSV 已复制到剪贴板（无可用分享应用）" else "导出失败：${copyErr ?: "无可用剪贴板或分享应用"}",
+                                        toastToo = true
+                                    )
+                                }
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f)

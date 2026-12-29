@@ -300,7 +300,8 @@ private fun TwsMainScaffold(
     val title = st.deviceName.ifEmpty { "iQOO TWS Air3 Pro" }
     val statusDot = when {
         !btEnabled && vm.adapter() != null -> "蓝牙未开启"
-        st.connected -> "● 已连接 · 蓝牙"
+        st.usable -> "● 已连接 · 蓝牙"
+        st.connected && !st.linkAlive -> "● 链路无响应"
         st.reconnecting -> vm.humanStatus(st.statusText)
         st.connecting -> "连接中…"
         else -> vm.humanStatus(st.statusText)

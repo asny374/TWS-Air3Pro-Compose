@@ -189,9 +189,9 @@ fun HomeScreen(
         }
 
         if (!st.connected) {
-            // 未连接时如果有上次缓存电量，用柔和卡片先预览
+            // 未连接时如果有上次缓存电量，明确标注已断开非实时，不冒充实时
             if (st.batL >= 0 || st.batR >= 0 || st.batCase >= 0) {
-                SectionCard("上次电量缓存") {
+                SectionCard("上次电量缓存（已断开 · 非实时）") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly
@@ -231,8 +231,17 @@ fun HomeScreen(
                     )
                     FilledTonalButton(
                         onClick = {
-                            refreshListTick++
-                            vm.showFeedback("已刷新配对列表", toastToo = false)
+                            if (!hasBtPerm || !btEnabled) {
+                                vm.showFeedback("刷新配对列表失败：请先开启蓝牙并授予权限", toastToo = true)
+                            } else {
+                                try {
+                                    ad.bondedDevices
+                                    refreshListTick++
+                                    vm.showFeedback("已刷新配对列表", toastToo = false)
+                                } catch (_: SecurityException) {
+                                    vm.showFeedback("刷新配对列表失败：缺少蓝牙权限", toastToo = true)
+                                }
+                            }
                         },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                         modifier = Modifier.height(32.dp)
@@ -276,8 +285,9 @@ fun HomeScreen(
         }
 
         // ==================== 已连接：Hero 视觉电量仪表主卡 ====================
+        val stale = !st.usable || st.cachedBat
         val total = if (st.batL >= 0 && st.batR >= 0) minOf(st.batL, st.batR) else maxOf(st.batL, st.batR)
-        val predMins = if (!st.cachedBat && st.usable) {
+        val predMins = if (!stale) {
             UsageTracker.predictMinutes(ctx, st.batL, st.batR, st.noiseMode)
         } else -1
 
@@ -300,14 +310,18 @@ fun HomeScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         StatusPulseDot(
-                            color = MaterialTheme.colorScheme.primary,
-                            pulsing = ui.animEnabled && st.linkAlive
+                            color = if (st.linkAlive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            pulsing = ui.animEnabled && st.usable
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = if (st.cachedBat) "已连接 · 刷新电量中" else "已连接 · 实时电量",
+                            text = when {
+                                !st.linkAlive -> "链路无响应 · 电量可能陈旧"
+                                st.cachedBat -> "已连接 · 刷新电量中"
+                                else -> "已连接 · 实时电量"
+                            },
                             style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = if (st.linkAlive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -316,7 +330,11 @@ fun HomeScreen(
                         shape = RoundedCornerShape(999.dp)
                     ) {
                         Text(
-                            text = if (predMins >= 0) "约可用 ${UsageTracker.fmtDur(predMins * 60000L)}" else "续航学习中",
+                            text = when {
+                                !st.linkAlive -> "链路异常"
+                                predMins >= 0 -> "约可用 ${UsageTracker.fmtDur(predMins * 60000L)}"
+                                else -> "续航学习中"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                             fontWeight = FontWeight.Medium,
@@ -334,37 +352,46 @@ fun HomeScreen(
                 ) {
                     BatteryArcGauge(
                         label = "左耳",
-                        subLabel = if (st.cachedBat) "上次" else null,
+                        subLabel = when {
+                            !st.linkAlive -> "陈旧"
+                            st.cachedBat -> "上次"
+                            else -> null
+                        },
                         percent = st.batL,
-                        charging = !st.cachedBat && (st.chargeBits and 1) != 0,
-                        dimmed = st.cachedBat,
+                        charging = !stale && (st.chargeBits and 1) != 0,
+                        dimmed = stale,
                         animate = ui.animEnabled
                     )
                     BatteryArcGauge(
                         label = "右耳",
-                        subLabel = if (st.cachedBat) "上次" else null,
+                        subLabel = when {
+                            !st.linkAlive -> "陈旧"
+                            st.cachedBat -> "上次"
+                            else -> null
+                        },
                         percent = st.batR,
-                        charging = !st.cachedBat && (st.chargeBits and 2) != 0,
-                        dimmed = st.cachedBat,
+                        charging = !stale && (st.chargeBits and 2) != 0,
+                        dimmed = stale,
                         animate = ui.animEnabled
                     )
                     BatteryArcGauge(
                         label = "充电盒",
                         subLabel = when {
+                            !st.linkAlive -> if (st.batCase >= 0) "陈旧" else "待入盒"
                             st.batCaseLive -> "实时"
                             st.batCase >= 0 -> "上次"
                             else -> "待入盒"
                         },
                         percent = st.batCase,
-                        charging = st.batCaseLive && (st.chargeBits and 4) != 0,
-                        dimmed = !st.batCaseLive && st.batCase < 0,
+                        charging = st.usable && st.batCaseLive && (st.chargeBits and 4) != 0,
+                        dimmed = !st.usable || (!st.batCaseLive && st.batCase < 0),
                         animate = ui.animEnabled
                     )
                 }
 
                 val lowCharging = (st.batL == total && (st.chargeBits and 1) != 0) ||
                     (st.batR == total && (st.chargeBits and 2) != 0)
-                if (!st.cachedBat && total in 0..20 && !lowCharging) {
+                if (!stale && total in 0..20 && !lowCharging) {
                     Spacer(Modifier.height(10.dp))
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -401,10 +428,13 @@ fun HomeScreen(
         // ==================== 降噪模式大图标 2x2 可视化卡片 ====================
         val ancUnknown = !(st.noiseMode == 1 || st.noiseMode == 2 ||
             (st.noiseMode == 0 && (st.ancLevel == 1 || st.ancLevel == 4)))
+        val ancConfirmedThisConn = st.usable && st.ancConfirmedAt > 0L && st.ancConfirmedAt >= st.handshakeAt
         val ancPending = "noise" in ui.pendingKeys
         val ancTitle = "降噪模式" + when {
             ancPending -> "（切换中…）"
+            !st.linkAlive -> "（链路无响应 · 未确认）"
             ancUnknown -> if (st.noiseMode == 0 && st.ancLevel >= 0) "（未知档位）" else "（读取中）"
+            !ancConfirmedThisConn -> "（缓存 · 未确认）"
             else -> ""
         }
         Row(
@@ -423,7 +453,7 @@ fun HomeScreen(
             if (ui.devMode) {
                 FilterChip(
                     selected = false,
-                    onClick = { vm.gaia.sendForce(560) },
+                    onClick = { vm.refreshNoise() },
                     label = { Text("刷新560") }
                 )
             }
@@ -512,8 +542,7 @@ fun HomeScreen(
                         val next = if (st.lowLatency == 1) 0 else 1
                         vm.switchOp("lowlat", "游戏低延迟", 337, 593, next) { vm.gaia.st.lowLatency }
                     } else {
-                        vm.gaia.sendForce(593)
-                        vm.showFeedback("正在读取游戏低延迟状态…", toastToo = false)
+                        vm.refreshFeatures()
                     }
                 },
                 modifier = Modifier.weight(1f)
@@ -527,8 +556,7 @@ fun HomeScreen(
                         val next = if (st.wearMonitor == 1) 0 else 1
                         vm.switchOp("wear", "入耳检测", 259, 515, next) { vm.gaia.st.wearMonitor }
                     } else {
-                        vm.gaia.sendForce(515)
-                        vm.showFeedback("正在读取入耳检测状态…", toastToo = false)
+                        vm.refreshFeatures()
                     }
                 },
                 modifier = Modifier.weight(1f)
@@ -537,8 +565,9 @@ fun HomeScreen(
 
         // ==================== 快捷查找 ====================
         val findPending = "find" in ui.pendingKeys
-        val ringing = ui.findTarget == 2 || ui.findTarget == 4 || st.findState in listOf(1, 2, 4)
+        val ringing = st.usable && (ui.findTarget == 2 || ui.findTarget == 4 || st.findState in listOf(1, 2, 4))
         val ringStatus = when {
+            !st.usable -> ""
             ui.findTarget == 2 || st.findState == 2 -> "（左耳响铃中）"
             ui.findTarget == 4 || st.findState == 4 -> "（右耳响铃中）"
             st.findState == 1 -> "（双耳响铃中）"
@@ -600,12 +629,7 @@ fun HomeScreen(
                 )
                 if (ui.devMode) {
                     FilledTonalButton(
-                        onClick = {
-                            vm.gaia.sendForce(521)
-                            vm.gaia.sendForce(539)
-                            vm.gaia.sendForce(533)
-                            vm.gaia.sendForce(541)
-                        },
+                        onClick = { vm.refreshHardwareInfo() },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
                     ) { Text("刷新信息") }
                 }

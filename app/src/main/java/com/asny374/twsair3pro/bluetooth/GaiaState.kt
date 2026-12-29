@@ -30,6 +30,13 @@ data class GaiaResponse(
     val receivedAt: Long = System.currentTimeMillis()
 )
 
+data class GaiaSendFailure(
+    val cmd: Int,
+    val gen: Int,
+    val reason: String,
+    val at: Long = System.currentTimeMillis()
+)
+
 /**
  * 不可变全局状态快照，由 GaiaClient 通过 StateFlow 推送给 Compose UI 与小部件。
  * -1 / 空字符串表示未知。
@@ -99,7 +106,8 @@ data class GaiaState(
     val lastProbeAt: Long = 0L,
     val linkAlive: Boolean = false
 ) {
-    val usable: Boolean get() = connected && handshakeOk
+    /** 链路真正可用：已连接、握手通过且心跳判定链路仍存活（条目 8：不看 linkAlive 会装活 60 秒）。 */
+    val usable: Boolean get() = connected && handshakeOk && linkAlive
 
     val fwDisplayText: String
         get() = when {

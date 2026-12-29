@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.asny374.twsair3pro.data.ExportValidator
 import com.asny374.twsair3pro.ui.MainUiState
 import com.asny374.twsair3pro.ui.MainViewModel
 import com.asny374.twsair3pro.ui.components.ConfirmActionDialog
@@ -111,33 +112,40 @@ fun LogScreen(
                 OutlinedButton(onClick = { vm.setTab(3) }) { Text("返回设置") }
                 FilledTonalButton(onClick = {
                     withRedactCheck("复制") {
-                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        if (cm == null) {
-                            vm.showFeedback("复制失败：剪贴板服务不可用", toastToo = true)
-                        } else {
-                            cm.setPrimaryClip(ClipData.newPlainText("tws-log", vm.exportLogText()))
-                            vm.showFeedback("已复制", toastToo = true)
+                        when (val check = ExportValidator.validateForClipboard(vm.exportLogText(), "暂无日志可复制")) {
+                            is ExportValidator.CheckResult.Fail -> vm.showFeedback(check.message, toastToo = true)
+                            is ExportValidator.CheckResult.Ok -> {
+                                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                if (cm == null) {
+                                    vm.showFeedback("复制失败：剪贴板服务不可用", toastToo = true)
+                                } else {
+                                    try {
+                                        cm.setPrimaryClip(ClipData.newPlainText("tws-log", check.text))
+                                        vm.showFeedback("已复制", toastToo = true)
+                                    } catch (e: RuntimeException) {
+                                        vm.showFeedback("复制失败：系统拒绝写入剪贴板（可能超限）", toastToo = true)
+                                    }
+                                }
+                            }
                         }
                     }
                 }) { Text("复制全部") }
                 FilledTonalButton(onClick = {
                     withRedactCheck("分享") {
-                        try {
-                            val full = vm.exportLogText()
-                            // 限制 Binder EXTRA_TEXT 体积，防止超大日志触发 TransactionTooLargeException
-                            val truncated = full.length > 60_000
-                            val payload = if (truncated) full.substring(full.length - 60_000) else full
-                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_SUBJECT, "TWS轻控帧日志")
-                                putExtra(Intent.EXTRA_TEXT, payload)
+                        when (val check = ExportValidator.validateForShare(vm.exportLogText(), "暂无日志可分享")) {
+                            is ExportValidator.CheckResult.Fail -> vm.showFeedback(check.message, toastToo = true)
+                            is ExportValidator.CheckResult.Ok -> {
+                                try {
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, "TWS轻控帧日志")
+                                        putExtra(Intent.EXTRA_TEXT, check.text)
+                                    }
+                                    ctx.startActivity(Intent.createChooser(intent, "导出日志"))
+                                } catch (_: Exception) {
+                                    vm.showFeedback("分享失败：没有可用分享应用或超过系统限制，请改用「导出文件」", toastToo = true)
+                                }
                             }
-                            ctx.startActivity(Intent.createChooser(intent, "导出日志"))
-                            if (truncated) {
-                                vm.showFeedback("日志较长已截取末尾分享，完整日志请用「导出文件」", toastToo = true)
-                            }
-                        } catch (_: Exception) {
-                            vm.showFeedback("没有找到可分享的应用，请使用「复制全部」或「导出文件」", toastToo = true)
                         }
                     }
                 }) { Text("分享") }
@@ -202,6 +210,13 @@ fun LogScreen(
 }
 
 private fun exportLogFile(ctx: Context, vm: MainViewModel) {
+    val content = when (val check = ExportValidator.validateForFile(vm.exportLogText(), "暂无日志可导出")) {
+        is ExportValidator.CheckResult.Fail -> {
+            vm.showFeedback(check.message, toastToo = true)
+            return
+        }
+        is ExportValidator.CheckResult.Ok -> check.text
+    }
     var createdUri: android.net.Uri? = null
     try {
         val name = "TWS轻控日志-${SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())}.txt"
@@ -218,7 +233,7 @@ private fun exportLogFile(ctx: Context, vm: MainViewModel) {
         }
         val os = ctx.contentResolver.openOutputStream(uri)
             ?: throw java.io.IOException("无法打开 Download 输出流")
-        os.use { it.write(vm.exportLogText().toByteArray(StandardCharsets.UTF_8)) }
+        os.use { it.write(content.toByteArray(StandardCharsets.UTF_8)) }
         vm.showFeedback("已导出到 Download/$name", toastToo = true)
         try {
             val share = Intent(Intent.ACTION_SEND).apply {

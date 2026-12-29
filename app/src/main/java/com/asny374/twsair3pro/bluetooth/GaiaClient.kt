@@ -15,6 +15,7 @@ import android.os.PowerManager
 import com.asny374.twsair3pro.data.RefreshCfg
 import com.asny374.twsair3pro.data.UsageTracker
 import com.asny374.twsair3pro.widget.TwsWidget
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -233,6 +234,9 @@ class GaiaClient private constructor(context: Context) {
     private val _responses = MutableSharedFlow<GaiaResponse>(extraBufferCapacity = 64)
     val responses: SharedFlow<GaiaResponse> = _responses.asSharedFlow()
 
+    private val _sendFailures = MutableSharedFlow<GaiaSendFailure>(extraBufferCapacity = 32)
+    val sendFailures: SharedFlow<GaiaSendFailure> = _sendFailures.asSharedFlow()
+
     private val _logEvents = MutableSharedFlow<String>(extraBufferCapacity = 128)
     val logEvents: SharedFlow<String> = _logEvents.asSharedFlow()
 
@@ -257,7 +261,8 @@ class GaiaClient private constructor(context: Context) {
         val frame: ByteArray,
         val vendor: Int,
         val cmd: Int,
-        val ver: Int
+        val ver: Int,
+        val onWritten: ((Boolean, String?) -> Unit)? = null
     )
 
     private val writeQueue = LinkedBlockingQueue<OutFrame>(64)
@@ -541,6 +546,10 @@ class GaiaClient private constructor(context: Context) {
                             linkAlive = false,
                             batCaseLive = false,
                             chargeBits = 0,
+                            findState = -1,
+                            wearRaw = -1,
+                            ancConfirmedAt = 0L,
+                            cachedBat = it.batL >= 0 || it.batR >= 0 || it.batCase >= 0,
                             statusText = "蓝牙已关闭"
                         )
                     }
@@ -593,6 +602,10 @@ class GaiaClient private constructor(context: Context) {
                             linkAlive = false,
                             batCaseLive = false,
                             chargeBits = 0,
+                            findState = -1,
+                            wearRaw = -1,
+                            ancConfirmedAt = 0L,
+                            cachedBat = it.batL >= 0 || it.batR >= 0 || it.batCase >= 0,
                             statusText = "配对已删除"
                         )
                     }
@@ -684,6 +697,10 @@ class GaiaClient private constructor(context: Context) {
                         linkAlive = false,
                         batCaseLive = false,
                         chargeBits = 0,
+                        findState = -1,
+                        wearRaw = -1,
+                        ancConfirmedAt = 0L,
+                        cachedBat = it.batL >= 0 || it.batR >= 0 || it.batCase >= 0,
                         statusText = nextStatus
                     )
                 }
@@ -977,8 +994,18 @@ class GaiaClient private constructor(context: Context) {
         closeQuiet(connectingSocket)
         connectingSocket = null
         out = null
-        writeQueue.clear()
+        val dropped = ArrayList<OutFrame>()
+        writeQueue.drainTo(dropped)
+        for (f in dropped) {
+            notifyFrameDrop(f, "连接已关闭，帧未写出")
+        }
         pendingQuery.clear()
+    }
+
+    private fun notifyFrameDrop(f: OutFrame, reason: String) {
+        log("丢帧上报 cmd=${f.cmd}（$reason）")
+        f.onWritten?.invoke(false, reason)
+        _sendFailures.tryEmit(GaiaSendFailure(f.cmd, f.gen, reason))
     }
 
     fun disconnectManual(): Boolean {
@@ -998,6 +1025,10 @@ class GaiaClient private constructor(context: Context) {
                     linkAlive = false,
                     batCaseLive = false,
                     chargeBits = 0,
+                    findState = -1,
+                    wearRaw = -1,
+                    ancConfirmedAt = 0L,
+                    cachedBat = it.batL >= 0 || it.batR >= 0 || it.batCase >= 0,
                     statusText = "已断开"
                 )
             }
@@ -1025,6 +1056,10 @@ class GaiaClient private constructor(context: Context) {
                     linkAlive = false,
                     batCaseLive = false,
                     chargeBits = 0,
+                    findState = -1,
+                    wearRaw = -1,
+                    ancConfirmedAt = 0L,
+                    cachedBat = it.batL >= 0 || it.batR >= 0 || it.batCase >= 0,
                     statusText = "未连接"
                 )
             }
@@ -1128,18 +1163,25 @@ class GaiaClient private constructor(context: Context) {
                     } catch (_: InterruptedException) {
                         continue
                     }
-                    if (f.gen != reconnectGen.get() || f.out !== out) continue
+                    if (f.gen != reconnectGen.get() || f.out !== out) {
+                        notifyFrameDrop(f, "连接状态已变更，帧被丢弃")
+                        continue
+                    }
                     writeInProgressSince = System.currentTimeMillis()
                     try {
                         f.out.write(f.frame)
                         f.out.flush()
                     } catch (e: Exception) {
                         writeInProgressSince = 0L
+                        val reason = "发送失败：${classify(e)}"
                         log("发送失败 cmd=${f.cmd} ${e.message}")
-                        onLinkDead("发送失败：${classify(e)}", f.gen)
+                        f.onWritten?.invoke(false, reason)
+                        _sendFailures.tryEmit(GaiaSendFailure(f.cmd, f.gen, reason))
+                        onLinkDead(reason, f.gen)
                         continue
                     }
                     writeInProgressSince = 0L
+                    f.onWritten?.invoke(true, null)
                     if (logEnabled && devMode()) {
                         log("→ v${f.ver} vendor=${f.vendor} cmd=${f.cmd} (${describe(f.cmd)}) ${hex(f.frame)}")
                     }
@@ -1157,10 +1199,10 @@ class GaiaClient private constructor(context: Context) {
         return cmd == 548 || cmd == 1289 || cmd == (16387 or 0x8000)
     }
 
-    fun sendForce(cmd: Int): Boolean = sendInternal(27, cmd, ByteArray(0), forceQuery = true)
+    fun sendForce(cmd: Int): Boolean = sendInternal(27, cmd, ByteArray(0), forceQuery = true, onWritten = null)
 
     fun send(vendor: Int, cmd: Int, payload: ByteArray): Boolean =
-        sendInternal(vendor, cmd, payload, forceQuery = false)
+        sendInternal(vendor, cmd, payload, forceQuery = false, onWritten = null)
 
     fun send(cmd: Int, vararg payload: Int): Boolean {
         val p = ByteArray(payload.size)
@@ -1174,7 +1216,41 @@ class GaiaClient private constructor(context: Context) {
         return send(27, cmd, p)
     }
 
-    private fun sendInternal(vendor: Int, cmd: Int, payload: ByteArray, forceQuery: Boolean): Boolean {
+    /** 真正等待 writer 线程写出并 flush 才返回成功；丢帧/写失败返回 Result.failure（条目 5）。 */
+    suspend fun sendAwaitWrite(vendor: Int, cmd: Int, payload: ByteArray, forceQuery: Boolean = false): Result<Unit> {
+        val deferred = CompletableDeferred<Result<Unit>>()
+        val queued = sendInternal(vendor, cmd, payload, forceQuery = forceQuery) { ok, err ->
+            if (!deferred.isCompleted) {
+                deferred.complete(if (ok) Result.success(Unit) else Result.failure(IllegalStateException(err ?: "发送失败")))
+            }
+        }
+        if (!queued) {
+            return Result.failure(IllegalStateException(if (!st.usable) "未连接或链路无响应，未发送" else "发送队列忙或被拒绝"))
+        }
+        return deferred.await()
+    }
+
+    suspend fun sendAwaitWrite(cmd: Int, vararg payload: Int): Result<Unit> {
+        val p = ByteArray(payload.size)
+        for (i in payload.indices) {
+            if (payload[i] !in 0..255) {
+                return Result.failure(IllegalArgumentException("参数越界 cmd=$cmd"))
+            }
+            p[i] = payload[i].toByte()
+        }
+        return sendAwaitWrite(27, cmd, p, forceQuery = false)
+    }
+
+    suspend fun sendForceAwaitWrite(cmd: Int): Result<Unit> =
+        sendAwaitWrite(27, cmd, ByteArray(0), forceQuery = true)
+
+    private fun sendInternal(
+        vendor: Int,
+        cmd: Int,
+        payload: ByteArray,
+        forceQuery: Boolean,
+        onWritten: ((Boolean, String?) -> Unit)?
+    ): Boolean {
         if (payload.size > 255) {
             log("payload 超过255拒绝发送 cmd=$cmd")
             return false
@@ -1187,6 +1263,10 @@ class GaiaClient private constructor(context: Context) {
         }
         if (!st.handshakeOk && !isHandshakePhaseAllowed(vendor, cmd)) {
             log("握手未完成，拒绝设置命令 cmd=$cmd")
+            return false
+        }
+        if (st.handshakeOk && !st.linkAlive && !(vendor == 27 && cmd == 519)) {
+            log("链路无响应，拒绝发送 cmd=$cmd")
             return false
         }
         var qkey: String? = null
@@ -1213,9 +1293,10 @@ class GaiaClient private constructor(context: Context) {
             write(payload)
         }.toByteArray()
         ensureWriter()
-        if (!writeQueue.offer(OutFrame(gen, o, f, vendor, cmd, ver))) {
+        if (!writeQueue.offer(OutFrame(gen, o, f, vendor, cmd, ver, onWritten))) {
             if (qkey != null) pendingQuery.remove(qkey)
             log("发送队列满（写阻塞？），丢弃 cmd=$cmd")
+            _sendFailures.tryEmit(GaiaSendFailure(cmd, gen, "发送队列满"))
             return false
         }
         if (qkey != null) watchTimeout(cmd, sentAt, gen)
@@ -1266,6 +1347,10 @@ class GaiaClient private constructor(context: Context) {
                     linkAlive = false,
                     batCaseLive = false,
                     chargeBits = 0,
+                    findState = -1,
+                    wearRaw = -1,
+                    ancConfirmedAt = 0L,
+                    cachedBat = it.batL >= 0 || it.batR >= 0 || it.batCase >= 0,
                     disconnectReason = reason
                 )
             }
@@ -1500,7 +1585,7 @@ class GaiaClient private constructor(context: Context) {
                 }
                 _state.update { it.copy(caps = sb.toString().trim()) }
             }
-            560, 304 -> if (p.size >= 4) {
+            560 -> if (p.size >= 4) {
                 val newMode = range(p, 1, 2)
                 val newLevel = range(p, 2, 4)
                 val newSub = u(p, 3)
@@ -1521,6 +1606,10 @@ class GaiaClient private constructor(context: Context) {
                 }
                 saveCache(next)
             }
+            304 -> {
+                // 条目 6：304 只是写 ACK，不落盘、不刷新 ancConfirmedAt，立刻发 560 读回确认
+                sendForce(560)
+            }
             629 -> if (p.size >= 2) {
                 _state.update { it.copy(earEvent629 = u(p, 1)) }
                 val g0 = reconnectGen.get()
@@ -1530,26 +1619,40 @@ class GaiaClient private constructor(context: Context) {
                     if (g0 == reconnectGen.get() && usable()) sendForce(519)
                 }
             }
-            514, 258 -> if (p.size >= 3) {
+            514 -> if (p.size >= 3) {
                 _state.update { it.copy(doubleL = u(p, 1), doubleR = u(p, 2)) }
             }
-            561, 305 -> if (p.size >= 4) {
+            258 -> sendForce(514)
+            561 -> if (p.size >= 4) {
                 when (u(p, 1)) {
                     5 -> _state.update { it.copy(longL = u(p, 2), longR = u(p, 3)) }
                     6 -> _state.update { it.copy(tripleL = u(p, 2), tripleR = u(p, 3)) }
                 }
             }
-            515, 259 -> if (p.size >= 2) _state.update { it.copy(wearMonitor = bin(p, 1)) }
-            523, 267 -> if (p.size >= 2) _state.update { it.copy(autoPlay = bin(p, 1)) }
-            593, 337 -> if (p.size >= 2) _state.update { it.copy(lowLatency = bin(p, 1)) }
-            594, 338 -> if (p.size >= 2) _state.update { it.copy(hearing = bin(p, 1)) }
-            595, 339 -> if (p.size >= 2) _state.update { it.copy(hearingTone = bin(p, 1)) }
-            581, 325 -> _state.update { it.copy(quickVoice = u(p, 1)) }
-            516, 260 -> if (p.size >= 2) _state.update { it.copy(micMode = range(p, 1, 2)) }
-            517, 261 -> if (p.size >= 2) _state.update { it.copy(aov = bin(p, 1)) }
-            544, 288 -> if (p.size >= 2) _state.update { it.copy(findState = range(p, 1, 5)) }
+            305 -> if (p.size >= 2) {
+                val sub = u(p, 1)
+                if (sub == 5 || sub == 6) send(561, sub)
+            }
+            515 -> if (p.size >= 2) _state.update { it.copy(wearMonitor = bin(p, 1)) }
+            259 -> sendForce(515)
+            523 -> if (p.size >= 2) _state.update { it.copy(autoPlay = bin(p, 1)) }
+            267 -> sendForce(523)
+            593 -> if (p.size >= 2) _state.update { it.copy(lowLatency = bin(p, 1)) }
+            337 -> sendForce(593)
+            594 -> if (p.size >= 2) _state.update { it.copy(hearing = bin(p, 1)) }
+            338 -> sendForce(594)
+            595 -> if (p.size >= 2) _state.update { it.copy(hearingTone = bin(p, 1)) }
+            339 -> sendForce(595)
+            581 -> _state.update { it.copy(quickVoice = u(p, 1)) }
+            325 -> sendForce(581)
+            516 -> if (p.size >= 2) _state.update { it.copy(micMode = range(p, 1, 2)) }
+            260 -> sendForce(516)
+            517 -> if (p.size >= 2) _state.update { it.copy(aov = bin(p, 1)) }
+            261 -> sendForce(517)
+            544 -> if (p.size >= 2) _state.update { it.copy(findState = range(p, 1, 5)) }
+            288 -> sendForce(544)
             588 -> if (p.size >= 2) _state.update { it.copy(dualSwitch = bin(p, 1)) }
-            332 -> if (p.size >= 8) _state.update { it.copy(dualSwitch = bin(p, 7)) }
+            332 -> sendForce(588)
             585 -> parseDualLocked(p)
             587 -> {
                 val mac = macStr(p, 1)

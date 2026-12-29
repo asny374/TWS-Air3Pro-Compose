@@ -252,8 +252,8 @@ fun ControlScreen(
                                 ackCmd = 260,
                                 confirmCmds = intArrayOf(516),
                                 checker = { vm.gaia.st.micMode == code },
-                                sendAction = { vm.gaia.send(260, code) },
-                                rollbackQuery = { vm.gaia.send(516) },
+                                sendAction = { vm.gaia.sendAwaitWrite(260, code).isSuccess },
+                                rollbackQuery = { if (vm.gaia.usable()) vm.gaia.sendForce(516) },
                                 readbackCmd = 516
                             )
                         }
@@ -272,8 +272,8 @@ fun ControlScreen(
                                 ackCmd = 261,
                                 confirmCmds = intArrayOf(517),
                                 checker = { vm.gaia.st.aov == code },
-                                sendAction = { vm.gaia.send(261, code) },
-                                rollbackQuery = { vm.gaia.send(517) },
+                                sendAction = { vm.gaia.sendAwaitWrite(261, code).isSuccess },
+                                rollbackQuery = { if (vm.gaia.usable()) vm.gaia.sendForce(517) },
                                 readbackCmd = 517
                             )
                         }
@@ -366,14 +366,7 @@ fun ControlScreen(
                         Text("能力表：${st.caps}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Spacer(Modifier.height(8.dp))
-                    FilledTonalButton(onClick = {
-                        vm.gaia.sendForce(521)
-                        vm.gaia.sendForce(630)
-                        vm.gaia.sendForce(539)
-                        vm.gaia.sendForce(533)
-                        vm.gaia.sendForce(541)
-                        vm.showFeedback("正在刷新硬件信息…", toastToo = false)
-                    }) { Text("刷新硬件信息") }
+                    FilledTonalButton(onClick = { vm.refreshHardwareInfo() }) { Text("刷新硬件信息") }
                 }
             }
         }
