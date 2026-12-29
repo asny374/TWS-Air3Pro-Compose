@@ -18,6 +18,23 @@ import com.asny374.twsair3pro.data.RefreshCfg
 import com.asny374.twsair3pro.ui.MainActivity
 import java.util.Locale
 
+internal fun widgetConnectionText(connected: Boolean, cached: Boolean, status: String): String = when {
+    !connected -> status
+    cached -> "已连接(待同步)"
+    else -> "已连接"
+}
+
+internal fun widgetAncDescription(label: String, connected: Boolean, liveAnc: Boolean, selected: Boolean): String {
+    if (liveAnc && selected) return "$label，当前降噪模式"
+    val previous = if (selected) "，上次降噪模式" else ""
+    val action = when {
+        !connected -> "未连接，点击打开应用"
+        !liveAnc -> "状态待同步，点击切换"
+        else -> "点击切换"
+    }
+    return "$label$previous，$action"
+}
+
 /**
  * 自适应桌面小部件（2x1 / 4x1 / 2x2 / 4x2，API 31+ 4 组规范尺寸映射 + 莫奈动态色）。
  * - 条目 6：小部件降噪切换不乐观伪造当前模式，走 GaiaClient.requestWidgetAncSwitch 等待 560 读回确认并展示切换中/失败提示；
@@ -41,7 +58,6 @@ class TwsWidget : AppWidgetProvider() {
             scheduled = false
             refreshPending = false
             refreshNow(ctx)
-            scheduleNext(ctx)
         }
 
         @Synchronized
@@ -51,14 +67,7 @@ class TwsWidget : AppWidgetProvider() {
             val app = ctx.applicationContext
             val run = Runnable {
                 scheduled = false
-                try {
-                    val mgr = AppWidgetManager.getInstance(app)
-                    if (mgr.getAppWidgetIds(ComponentName(app, TwsWidget::class.java)).isEmpty()) return@Runnable
-                } catch (_: Exception) {
-                    return@Runnable
-                }
                 refreshNow(app)
-                scheduleNext(app)
             }
             scheduledRun = run
             val periodSec = RefreshCfg.widgetSec(ctx).toLong()
@@ -90,6 +99,8 @@ class TwsWidget : AppWidgetProvider() {
                 val mgr = AppWidgetManager.getInstance(ctx)
                 val ids = mgr.getAppWidgetIds(ComponentName(ctx, TwsWidget::class.java))
                 if (ids.isEmpty()) return
+                // 进程重建后，首次状态推送也能恢复定时刷新，无需等待系统 onUpdate。
+                scheduleNext(ctx)
                 val v = buildViews(ctx)
                 for (id in ids) mgr.updateAppWidget(id, v)
             } catch (_: Exception) {
@@ -100,7 +111,6 @@ class TwsWidget : AppWidgetProvider() {
             val g = GaiaClient.peek()
             val p = ctx.getSharedPreferences("tws", Context.MODE_PRIVATE)
             val connected: Boolean
-            val rxFresh: Boolean
             val status: String
             val batL: Int
             val batR: Int
@@ -115,8 +125,8 @@ class TwsWidget : AppWidgetProvider() {
             if (g != null) {
                 val st = g.st
                 connected = st.usable
-                rxFresh = st.isRxFresh()
-                status = st.statusText
+                val rxFresh = st.isRxFresh(background = !g.isAppForeground())
+                status = if (st.connected && st.handshakeOk && !st.linkAlive) "链路无响应" else st.statusText
                 batL = st.batL
                 batR = st.batR
                 batCase = st.batCase
@@ -124,11 +134,10 @@ class TwsWidget : AppWidgetProvider() {
                 ancLevel = st.ancLevel
                 cached = st.cachedBat || !connected || !rxFresh
                 caseLive = st.batCaseLive && connected && rxFresh
-                liveAnc = connected && st.ancConfirmedAt > 0L && st.ancConfirmedAt >= st.handshakeAt
+                liveAnc = rxFresh && st.ancConfirmedAt > 0L && st.ancConfirmedAt >= st.handshakeAt
                 ancHint = st.widgetAncHint
             } else {
                 connected = false
-                rxFresh = false
                 status = "未连接"
                 batL = p.getInt("cacheBatL", -1)
                 batR = p.getInt("cacheBatR", -1)
@@ -155,11 +164,7 @@ class TwsWidget : AppWidgetProvider() {
                     else -> "降噪未知"
                 }
             }
-            val conn = when {
-                connected && rxFresh -> "已连接"
-                connected -> "已连接(待同步)"
-                else -> humanStatus(status)
-            }
+            val conn = widgetConnectionText(connected, cached, humanStatus(status))
             val hasCache = batL >= 0 || batR >= 0 || batCase >= 0 || ancKnown
             val suffix = if (cached && !connected && hasCache) "（上次）" else ""
             val fullStatus = "$conn · $anc$suffix"
@@ -170,10 +175,10 @@ class TwsWidget : AppWidgetProvider() {
                 "${if (caseLive) " " else if (batCase >= 0) "（上次）" else " "}$casePct"
 
             val map = linkedMapOf(
-                SizeF(110f, 64f) to layout(ctx, R.layout.widget_tws_2x1, compactStatus, lineBat, noiseMode, liveAnc),
-                SizeF(250f, 64f) to layout(ctx, R.layout.widget_tws_4x1, fullStatus, lineBat, noiseMode, liveAnc),
-                SizeF(110f, 110f) to layout(ctx, R.layout.widget_tws_2x2, fullStatus, multiBat, noiseMode, liveAnc),
-                SizeF(250f, 110f) to layout(ctx, R.layout.widget_tws_4x2, fullStatus, lineBat, noiseMode, liveAnc)
+                SizeF(110f, 64f) to layout(ctx, R.layout.widget_tws_2x1, compactStatus, lineBat, noiseMode, liveAnc, connected),
+                SizeF(250f, 64f) to layout(ctx, R.layout.widget_tws_4x1, fullStatus, lineBat, noiseMode, liveAnc, connected),
+                SizeF(110f, 110f) to layout(ctx, R.layout.widget_tws_2x2, fullStatus, multiBat, noiseMode, liveAnc, connected),
+                SizeF(250f, 110f) to layout(ctx, R.layout.widget_tws_4x2, fullStatus, lineBat, noiseMode, liveAnc, connected)
             )
             return RemoteViews(map)
         }
@@ -214,7 +219,8 @@ class TwsWidget : AppWidgetProvider() {
             status: String,
             battery: String,
             noiseMode: Int,
-            liveAnc: Boolean
+            liveAnc: Boolean,
+            connected: Boolean
         ): RemoteViews {
             val v = RemoteViews(ctx.packageName, layoutId)
             v.setTextViewText(R.id.widget_status, status)
@@ -234,12 +240,7 @@ class TwsWidget : AppWidgetProvider() {
                     if (liveAnc && noiseMode == mode) R.drawable.widget_btn_selected else R.drawable.widget_btn
                 )
                 v.setTextColor(btnIds[mode], btnTextColor)
-                val desc = labels[mode] + when {
-                    liveAnc && noiseMode == mode -> "，当前降噪模式"
-                    !liveAnc && noiseMode == mode -> "，上次降噪模式，非当前，未连接，点击打开应用"
-                    liveAnc -> "，点击切换"
-                    else -> "，未连接，点击打开应用"
-                }
+                val desc = widgetAncDescription(labels[mode], connected, liveAnc, selected = noiseMode == mode)
                 v.setContentDescription(btnIds[mode], desc)
             }
             val open = PendingIntent.getActivity(
@@ -290,6 +291,7 @@ class TwsWidget : AppWidgetProvider() {
         options: Bundle
     ) {
         mgr.updateAppWidget(id, buildViews(ctx))
+        scheduleNext(ctx)
     }
 
     override fun onReceive(ctx: Context, intent: Intent) {

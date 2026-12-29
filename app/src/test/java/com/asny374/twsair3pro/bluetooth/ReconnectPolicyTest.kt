@@ -8,6 +8,56 @@ import org.junit.Test
 class ReconnectPolicyTest {
 
     @Test
+    fun profileTakesOverTheLastHourlySlotAlreadyReservedByAcl() {
+        val now = 5_000_000L
+        val mac = "AA:BB:CC:DD:EE:FF"
+        val history = (1 until ReconnectBudgetEngine.MAX_PER_HOUR).map { now - it * 1_000L }
+        val engine = ReconnectBudgetEngine(initialHistory = history)
+        val first = engine.requestAclConnect(now, background = true, mac = mac)
+        assertEquals(ReconnectBudgetEngine.Decision.Proceed(1, 0L), first)
+        val profile = engine.requestAutoConnect(now + 500L, true, deviceOnlineInOs = true, mac = mac.lowercase())
+        assertEquals(first, profile)
+        assertEquals(1, engine.attempt)
+        assertEquals(history.sorted() + now, engine.exportHistory(now + 500L))
+        assertTrue(engine.requestAutoConnect(now + 950L, true, true, mac) is ReconnectBudgetEngine.Decision.Stop)
+    }
+
+    @Test
+    fun aclReservationDoesNotSurviveTimeoutDisconnectOrDeviceChange() {
+        val now = 5_000_000L
+        val mac = "AA:BB:CC:DD:EE:FF"
+        for (reason in listOf("timeout", "disconnect", "switch")) {
+            val engine = ReconnectBudgetEngine()
+            engine.requestAclConnect(now, false, mac)
+            when (reason) {
+                "timeout" -> engine.cancelAclSettle()
+                "disconnect" -> engine.onAclDisconnect(now + 250L, false)
+            }
+            val target = if (reason == "switch") "11:22:33:44:55:66" else mac
+            val fresh = engine.requestAutoConnect(now + 900L, true, true, target)
+            assertEquals(ReconnectBudgetEngine.Decision.Proceed(2, 0L), fresh)
+            assertEquals(listOf(now, now + 900L), engine.exportHistory(now + 900L))
+        }
+        val retry = ReconnectBudgetEngine(initialAttempt = 1)
+        val delayed = retry.requestAclConnect(now, false, mac) as ReconnectBudgetEngine.Decision.Proceed
+        assertTrue(delayed.delayMs > 0L)
+        assertEquals(ReconnectBudgetEngine.Decision.Proceed(3, 0L), retry.requestAutoConnect(now + 500L, true, true, mac))
+    }
+
+    @Test
+    fun foregroundProbeAndHeartbeatShareOneAckWindow() {
+        val policy = HeartbeatBackoffPolicy()
+        val now = 5_000_000L
+        val lastRx = now - 120_000L
+        assertTrue(policy.requestImmediateProbe(now))
+        assertFalse(policy.requestImmediateProbe(now + 50L))
+        assertEquals(HeartbeatBackoffPolicy.Action.Sleep(4_900L), policy.evaluate(now + 100L, lastRx, false))
+        assertTrue(policy.evaluate(now + 5_000L, lastRx, false) is HeartbeatBackoffPolicy.Action.MarkUnresponsive)
+        policy.onValidRx()
+        assertTrue(policy.requestImmediateProbe(now + 30_000L))
+    }
+
+    @Test
     fun aclFlappingDoesNotDoubleChargeAndHitsExactlyFiveRealAttempts() {
         val engine = ReconnectBudgetEngine()
         var now = 1_000_000L

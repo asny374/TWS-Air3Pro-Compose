@@ -10,6 +10,35 @@ import org.junit.Test
 class PrivacyMaskTest {
 
     @Test
+    fun ambiguousNamesOnlyMaskExplicitDeviceFields() {
+        val frame = "12:51:19.519 BT A2DP cmd=519 FF 03 00 1A AB CD ABCD"
+        val result = PrivacyMask.redactLogText(
+            raw = listOf(
+                frame,
+                "deviceName=519 设备名：A 双连设备 BT name=\"ABCD\" 已断开「1」",
+                "RFCOMM 已连上 AA:BB:CC:DD:EE:FF A，耗时 519ms",
+                "设备名称：A Earbuds",
+                "548 JSON: {\"device\":\"BT\",\"V\":\"1.2.3\"}"
+            ).joinToString("\n"),
+            deviceName = "519",
+            dualDevices = listOf(DualDevice("", "BT", 2, ByteArray(6))),
+            extraNames = listOf("A", "1", "ABCD", "A Earbuds")
+        ).lines()
+        assertEquals(frame, result[0])
+        assertEquals("deviceName=***DEV*** 设备名：***DEV*** 双连设备 ***DEV*** name=\"***DEV***\" 已断开「***DEV***」", result[1])
+        assertEquals("RFCOMM 已连上 **:**:**:**:**:** ***DEV***，耗时 519ms", result[2])
+        assertEquals("设备名称：***DEV***", result[3])
+        assertEquals("548 JSON: {\"device\":\"***\",\"V\":\"1.2.3\"}", result[4])
+    }
+
+    @Test
+    fun nameMatchingLogSyntaxCannotExposeSensitiveFrame() {
+        val text = PrivacyMask.redactLogText("cmd=533 FF 03 00 13 00 1B 82 15 00 42 43", deviceName = "cmd")
+        assertTrue(text.contains("***REDACTED_FRAME***"))
+        assertFalse(text.contains("42 43"))
+    }
+
+    @Test
     fun masksMacAndSnStrictlyForDisplaySurfaces() {
         // MAC hides OUI and middle octets, leaving only last 2 octets
         assertEquals("**:**:**:**:EE:FF", PrivacyMask.maskMac("aa:bb:cc:dd:ee:ff"))

@@ -56,8 +56,8 @@ fun StatsScreen(
     ui: MainUiState
 ) {
     val ctx = LocalContext.current
-    val tick = ui.statsVersion
-    var showClearUsage by remember { mutableStateOf(false) }
+    val tick = ui.statsVersion to st.deviceMac
+    var showClearUsage by remember(st.deviceMac) { mutableStateOf(false) }
 
     LaunchedEffect(st.usable) {
         while (st.usable) {
@@ -68,7 +68,7 @@ fun StatsScreen(
 
     if (showClearUsage) {
         ConfirmActionDialog(
-            title = "清空使用记录？",
+            title = "清空所有设备的使用记录？",
             message = "使用、充电和盒电量记录会被全部删掉，续航预测也会重新学习。",
             confirmLabel = "清空",
             onConfirm = {
@@ -98,7 +98,7 @@ fun StatsScreen(
             .padding(horizontal = 16.dp, vertical = 8.dp)
     ) {
         // ---- 1. 续航与健康 KPI 概览 ----
-        SectionCard("使用概览与续航预测") {
+        SectionCard("当前设备的使用概览与续航预测") {
             SettingSwitchRow(
                 label = "记录使用情况",
                 value = if (usageEnabled) 1 else 0,

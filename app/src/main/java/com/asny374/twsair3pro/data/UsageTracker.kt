@@ -14,7 +14,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 耳机使用记录（本地存储，最多 200 次会话 / 500 盒电量采样 / 100 次充电，保留 90 天）。
+ * 耳机使用记录（本地存储，每台最多 200 次会话 / 500 盒电量采样 / 100 次充电，保留 90 天）。
  * 审计加固：
  * 1. 分档耗电率使用真实「未充电放电时长」disAncMsL/disAncMsR 作分母，杜绝充电/单耳缺失拉低预测耗电率；
  * 2. 内存缓存 sessions/charges/caseSamples 并在读取时自动过滤 90 天过期记录，避免每帧重解析 SharedPreferences；
@@ -28,19 +28,81 @@ object UsageTracker {
     private const val KEEP_MS = 90L * 24 * 3600 * 1000
     private const val MERGE_GAP_MS = 3 * 60 * 1000L
     private const val LOW_REMIND_COOLDOWN = 2 * 3600 * 1000L
+    private const val LOW_REMIND_AT = "usageLowRemindAt"
+    private const val DEVICE_KEY = "usageDevice"
+    private const val BASELINE_END = "usageBaselineEnd"
+    private const val HISTORY_PREFIX = "usageByDevice/"
+    private val historyFields = listOf("usageSessions", "usageCharges", "usageCaseSamples")
 
     private fun prefs(c: Context): SharedPreferences =
         c.getSharedPreferences("tws", Context.MODE_PRIVATE)
 
     fun enabled(c: Context): Boolean = prefs(c).getBoolean("usageEnabled", true)
 
+    internal fun historyKey(field: String, mac: String): String =
+        if (mac.isBlank()) field else "$HISTORY_PREFIX${mac.trim().uppercase(Locale.US)}/$field"
+
+    private fun historyKey(c: Context, field: String): String =
+        historyKey(field, prefs(c).getString(DEVICE_KEY, null).orEmpty())
+
+    private val baselineKeys = buildList {
+        add(BASELINE_END)
+        add("usagePendingChargeFrom")
+        add("usagePendingCaseFrom")
+        add("usagePendingChargeL")
+        add("usagePendingChargeR")
+        add("usagePendingChargeCase")
+        for (k in 0..2) {
+            add("usageChgStart$k")
+            add("usageChgFrom$k")
+        }
+    }
+
+    internal fun removeBaselines(remove: (String) -> Unit) = baselineKeys.forEach(remove)
+
+    private fun SharedPreferences.Editor.resetBaselines() = also { editor ->
+        removeBaselines { editor.remove(it) }
+    }
+
+    private fun SharedPreferences.Editor.clearCurrentSession() =
+        remove("usageCur").remove("usageCurSeen").remove("usageCurSegStart")
+            .remove("usageCurAncMode").remove("usageCurAncStart")
+
+    internal fun migrateLegacyHistory(p: SharedPreferences, ed: SharedPreferences.Editor) {
+        // 删除配对后可能已无旧设备地址。保留无归属的原始记录，不能将其算到新耳机名下。
+        val owner = p.getString("lastMac", null).orEmpty().ifBlank { p.getString("cacheMac", null).orEmpty() }
+        if (owner.isBlank()) return
+        for (field in historyFields) {
+            p.getString(field, null)?.let { ed.putString(historyKey(field, owner), it).remove(field) }
+        }
+        val lastReminder = p.getLong(LOW_REMIND_AT, 0L)
+        if (lastReminder > 0L) ed.putLong(historyKey(LOW_REMIND_AT, owner), lastReminder).remove(LOW_REMIND_AT)
+    }
+
+    /** 在新连接的首帧之前切换。先用原设备的键收尾和落盘，再一次性更换统计归属。 */
+    @Synchronized
+    fun selectDevice(c: Context, deviceMac: String) {
+        val mac = deviceMac.trim().uppercase(Locale.US)
+        val p = prefs(c)
+        val previous = p.getString(DEVICE_KEY, null)
+        if (mac.isEmpty() || mac == previous) return
+        ensureLoaded(c)
+        onDisconnect(c, "切换设备")
+        val ed = p.edit()
+        if (previous == null) migrateLegacyHistory(p, ed)
+        ed.resetBaselines().putString(DEVICE_KEY, mac).apply()
+        resetCaches()
+    }
+
     @Synchronized
     fun setEnabled(c: Context, b: Boolean) {
-        prefs(c).edit().putBoolean("usageEnabled", b).apply()
+        val ed = prefs(c).edit().putBoolean("usageEnabled", b)
         if (!b) {
             cur = null
-            saveCur(c, force = true)
+            flushCaseSamples(c, System.currentTimeMillis())
+            ed.clearCurrentSession().resetBaselines()
         }
+        ed.apply()
     }
 
     data class Session(
@@ -250,7 +312,7 @@ object UsageTracker {
             return existing.filter { it.end == 0L || it.end >= cutoff }.toMutableList()
         }
         val out = mutableListOf<Session>()
-        val raw = prefs(c).getString("usageSessions", "").orEmpty()
+        val raw = prefs(c).getString(historyKey(c, "usageSessions"), "").orEmpty()
         for (line in raw.split("\n")) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
@@ -261,12 +323,15 @@ object UsageTracker {
         return out.toMutableList()
     }
 
-    private fun saveSessions(c: Context, list: List<Session>) {
+    private fun saveSessions(c: Context, list: List<Session>, completed: Session? = null) {
         val cutoff = System.currentTimeMillis() - KEEP_MS
         val keep = list.filter { it.end == 0L || it.end >= cutoff }.takeLast(MAX_SESSIONS)
         cachedSessions = keep.toMutableList()
         invalidateCompletedAgg()
-        prefs(c).edit().putString("usageSessions", keep.joinToString("\n") { enc(it) }).apply()
+        prefs(c).edit()
+            .putString(historyKey(c, "usageSessions"), keep.joinToString("\n") { enc(it) })
+            .putLong(BASELINE_END, completed?.end ?: 0L)
+            .apply()
     }
 
     @Synchronized
@@ -277,7 +342,7 @@ object UsageTracker {
             return existing.filter { it.end >= cutoff }.toMutableList()
         }
         val out = mutableListOf<Charge>()
-        val raw = prefs(c).getString("usageCharges", "").orEmpty()
+        val raw = prefs(c).getString(historyKey(c, "usageCharges"), "").orEmpty()
         for (line in raw.split("\n")) {
             val p = line.split(",")
             if (p.size < 6) continue
@@ -307,7 +372,7 @@ object UsageTracker {
         val encoded = keep.joinToString("\n") { x ->
             "${x.start},${x.end},${x.from},${x.to},${if (x.inferred) 1 else 0},${x.what.replace(',', ' ')}"
         }
-        prefs(c).edit().putString("usageCharges", encoded).apply()
+        prefs(c).edit().putString(historyKey(c, "usageCharges"), encoded).apply()
     }
 
     @Synchronized
@@ -318,7 +383,7 @@ object UsageTracker {
             return existing.filter { it[0] >= cutoff }.toMutableList()
         }
         val out = mutableListOf<LongArray>()
-        val raw = prefs(c).getString("usageCaseSamples", "").orEmpty()
+        val raw = prefs(c).getString(historyKey(c, "usageCaseSamples"), "").orEmpty()
         for (line in raw.split("\n")) {
             val p = line.split(",")
             if (p.size == 2) {
@@ -352,7 +417,7 @@ object UsageTracker {
         val keep = cachedCaseSamples ?: return
         caseSamplesDirty = false
         lastSaveCaseSamplesAt = now
-        prefs(c).edit().putString("usageCaseSamples", keep.joinToString("\n") { "${it[0]},${it[1]}" }).apply()
+        prefs(c).edit().putString(historyKey(c, "usageCaseSamples"), keep.joinToString("\n") { "${it[0]},${it[1]}" }).apply()
     }
 
     private fun saveCur(c: Context, force: Boolean = false) {
@@ -363,12 +428,7 @@ object UsageTracker {
         val s = cur
         val ed = prefs(c).edit()
         if (s == null) {
-            ed.remove("usageCur")
-                .remove("usageCurSeen")
-                .remove("usageCurSegStart")
-                .remove("usageCurAncMode")
-                .remove("usageCurAncStart")
-                .apply()
+            ed.clearCurrentSession().apply()
             return
         }
         ed.putString("usageCur", enc(s))
@@ -403,15 +463,13 @@ object UsageTracker {
         s.reason = "进程重启收尾"
         val list = sessions(c)
         list.add(s)
-        saveSessions(c, list)
-        p.edit()
-            .remove("usageCur")
-            .remove("usageCurSeen")
-            .remove("usageCurSegStart")
-            .remove("usageCurAncMode")
-            .remove("usageCurAncStart")
-            .apply()
+        saveSessions(c, list, completed = s)
+        p.edit().clearCurrentSession().apply()
     }
+
+    // 关闭记录或切换设备后，旧历史仍可查看，但不允许再次合并或据此推断充电。
+    internal fun eligibleBaseline(last: Session?, baselineEnd: Long): Boolean =
+        baselineEnd > 0L && last?.end == baselineEnd
 
     @Synchronized
     fun onConnect(c: Context) {
@@ -420,7 +478,7 @@ object UsageTracker {
         val now = System.currentTimeMillis()
         if (cur != null) return
         val list = sessions(c)
-        if (list.isNotEmpty()) {
+        if (eligibleBaseline(list.lastOrNull(), prefs(c).getLong(BASELINE_END, 0L))) {
             val last = list.last()
             if (last.end > 0L && now - last.end <= MERGE_GAP_MS) {
                 list.removeAt(list.lastIndex)
@@ -435,14 +493,15 @@ object UsageTracker {
                 saveCur(c, force = true)
                 return
             }
-            inferCharge(c, last)
+            inferCharge(prefs(c).edit(), last)
         }
         cur = Session(start = now, segStart = now, ancSegStart = now)
         saveCur(c, force = true)
     }
 
-    private fun inferCharge(c: Context, last: Session) {
-        val ed = prefs(c).edit()
+    internal fun inferCharge(ed: SharedPreferences.Editor, last: Session) {
+        // 将基线一次性转为待结算记录，避免短会话未保存时重连再次推断同一次充电。
+        ed.remove(BASELINE_END)
             .putLong("usagePendingChargeFrom", last.end)
             .putInt("usagePendingChargeL", last.eL)
             .putInt("usagePendingChargeR", last.eR)
@@ -620,7 +679,7 @@ object UsageTracker {
         if (keep) {
             val list = sessions(c)
             list.add(s)
-            saveSessions(c, list)
+            saveSessions(c, list, completed = s)
         }
         cur = null
         saveCur(c, force = true)
@@ -700,7 +759,8 @@ object UsageTracker {
         val mins = predictMinutes(c, l, r, mode)
         val low = minBat <= 20 || (mins in 0..30)
         if (!low) return
-        val last = prefs(c).getLong("usageLowRemindAt", 0L)
+        val reminderKey = historyKey(c, LOW_REMIND_AT)
+        val last = prefs(c).getLong(reminderKey, 0L)
         if (now - last < LOW_REMIND_COOLDOWN) return
         try {
             // 先校验通知权限与服务可用性，再写入冷却时间戳，避免无权限时白白消耗冷却
@@ -721,7 +781,7 @@ object UsageTracker {
                 .setAutoCancel(true)
                 .build()
             nm.notify(7301, n)
-            prefs(c).edit().putLong("usageLowRemindAt", now).apply()
+            prefs(c).edit().putLong(reminderKey, now).apply()
         } catch (_: Exception) {
         }
     }
@@ -813,33 +873,24 @@ object UsageTracker {
         else "最近 $last%，7 天内 $min%–$max%（$cnt 个采样）"
     }
 
-    @Synchronized
-    fun clearAll(c: Context) {
+    private fun resetCaches() {
         cur = null
-        cachedSessions = mutableListOf()
-        cachedCharges = mutableListOf()
-        cachedCaseSamples = mutableListOf()
+        cachedSessions = null
+        cachedCharges = null
+        cachedCaseSamples = null
+        lastSaveCurAt = 0L
+        lastSaveCaseSamplesAt = 0L
         caseSamplesDirty = false
         invalidateCompletedAgg()
-        prefs(c).edit()
-            .remove("usageSessions")
-            .remove("usageCharges")
-            .remove("usageCaseSamples")
-            .remove("usageCur")
-            .remove("usageCurSeen")
-            .remove("usageCurSegStart")
-            .remove("usageCurAncMode")
-            .remove("usageCurAncStart")
-            .remove("usagePendingChargeFrom")
-            .remove("usagePendingCaseFrom")
-            .remove("usagePendingChargeL")
-            .remove("usagePendingChargeR")
-            .remove("usagePendingChargeCase")
-            .remove("usageChgStart0").remove("usageChgFrom0")
-            .remove("usageChgStart1").remove("usageChgFrom1")
-            .remove("usageChgStart2").remove("usageChgFrom2")
-            .remove("usageLowRemindAt")
-            .apply()
+    }
+
+    @Synchronized
+    fun clearAll(c: Context) {
+        resetCaches()
+        val p = prefs(c)
+        val ed = p.edit()
+        p.all.keys.filter { it.startsWith(HISTORY_PREFIX) || it in historyFields }.forEach { ed.remove(it) }
+        ed.clearCurrentSession().resetBaselines().remove(LOW_REMIND_AT).apply()
     }
 
     fun fmtDur(ms: Long): String {

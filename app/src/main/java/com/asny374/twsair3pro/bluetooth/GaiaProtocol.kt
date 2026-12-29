@@ -2,6 +2,39 @@ package com.asny374.twsair3pro.bluetooth
 
 import java.util.Locale
 
+/** 同一指令可被用户刷新、事件和探活连续强制查询。按发包顺序匹配，同代次同指令保留单独的版本。 */
+internal class PendingQueries {
+    class Entry(val key: String, val sentAt: Long, val version: Int)
+    private val queues = mutableMapOf<String, ArrayDeque<Entry>>()
+
+    @Synchronized
+    fun enqueue(key: String, now: Long, version: Int, force: Boolean): Entry? {
+        val queue = queues.getOrPut(key) { ArrayDeque() }
+        // 与查询去重窗口一致。过期未答的请求不能一直占用下次响应。
+        while (queue.isNotEmpty() && now - queue.first().sentAt >= 2_000L) queue.removeFirst()
+        if (!force && queue.isNotEmpty()) return null
+        return Entry(key, now, version).also { queue.addLast(it) }
+    }
+
+    @Synchronized
+    fun takeVersion(key: String): Int? {
+        val queue = queues[key] ?: return null
+        val sent = queue.removeFirst()
+        if (queue.isEmpty()) queues.remove(key)
+        return sent.version
+    }
+
+    @Synchronized
+    fun drop(entry: Entry) {
+        val queue = queues[entry.key] ?: return
+        queue.remove(entry)
+        if (queue.isEmpty()) queues.remove(entry.key)
+    }
+
+    @Synchronized
+    fun clear() = queues.clear()
+}
+
 /**
  * 按设备 MAC 协商与持久化 GAIA 帧版本，并提供可控降级与过期重探路径（条目 9）。
  * - 首次连接优先尝试 v4 握手，若失败或超时自动降级至 v3 并按 MAC 保存；
@@ -119,6 +152,16 @@ internal class GaiaVersionNegotiator(private val store: Store) {
             ver = next,
             reason = "协议版本协商：v${if (next == 3) 4 else 3} 握手失败（$reason），降级尝试 v$next"
         )
+    }
+
+    /** 只统计确实以 v4 发出的查询。返回 true 表示应立即用 v3 重查。 */
+    @Synchronized
+    fun onQueryResponse(cmd: Int, sentVersion: Int?, failed: Boolean): Boolean {
+        if (cmd !in 514..519 || sentVersion != 4) return false
+        // 首屏批量查询可能在降级前就已全部发出，后到的 v4 拒绝也要各补查一次。
+        if (failed) return !activeLayeredQueries || onVendor27V4Rejected(activeMac)
+        onVendor27V4Success()
+        return false
     }
 
     /** 收到任意成功的 v4 查询回包时清零连续拒绝计数。 */

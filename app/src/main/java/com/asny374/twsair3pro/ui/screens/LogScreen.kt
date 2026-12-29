@@ -142,7 +142,7 @@ fun LogScreen(
                                         putExtra(Intent.EXTRA_SUBJECT, "TWS轻控帧日志")
                                         putExtra(Intent.EXTRA_TEXT, check.text)
                                     }
-                                    ctx.startActivity(Intent.createChooser(intent, "导出日志"))
+                                    ctx.startActivity(Intent.createChooser(intent, "分享日志"))
                                 } catch (_: Exception) {
                                     vm.showFeedback("分享失败：没有可用分享应用或超过系统限制，请改用「导出文件」", toastToo = true)
                                 }
@@ -236,15 +236,6 @@ private fun exportLogFile(ctx: Context, vm: MainViewModel) {
             ?: throw java.io.IOException("无法打开 Download 输出流")
         os.use { it.write(content.toByteArray(StandardCharsets.UTF_8)) }
         vm.showFeedback("已导出到 Download/$name", toastToo = true)
-        try {
-            val share = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            ctx.startActivity(Intent.createChooser(share, "分享日志文件"))
-        } catch (_: Exception) {
-        }
     } catch (e: Exception) {
         createdUri?.let {
             try { ctx.contentResolver.delete(it, null, null) } catch (_: Exception) {}

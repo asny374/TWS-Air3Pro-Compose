@@ -18,23 +18,49 @@ import org.junit.Test
 class FalseSuccessGuardTest {
 
     @Test
-    fun usableAndRxFreshnessPreventZombieAndBackgroundStaleState() {
+    fun rxFreshnessRequiresLiveLinkAndValidTimestamp() {
         val now = 1_000_000L
         val aliveFresh = GaiaState(connected = true, handshakeOk = true, linkAlive = true, lastRxAt = now - 10_000L)
         assertTrue(aliveFresh.usable)
         assertTrue(aliveFresh.isRxFresh(now))
 
-        // Background link with 120s-old RX is NOT fresh (cannot claim "real-time")
-        val bgStale = GaiaState(connected = true, handshakeOk = true, linkAlive = true, lastRxAt = now - 120_000L)
-        assertTrue(bgStale.usable)
-        assertFalse(bgStale.isRxFresh(now))
+        assertFalse(aliveFresh.copy(lastRxAt = 0L).isRxFresh(now))
+        assertFalse(aliveFresh.copy(lastRxAt = now + 1L).isRxFresh(now))
 
         val zombie = GaiaState(connected = true, handshakeOk = true, linkAlive = false, lastRxAt = now - 1_000L)
         assertFalse(zombie.usable)
         assertFalse(zombie.isRxFresh(now))
+        assertFalse(zombie.isRxFresh(now, background = true))
 
         val preHandshake = GaiaState(connected = true, handshakeOk = false, linkAlive = true, lastRxAt = now)
         assertFalse(preHandshake.usable)
+        assertFalse(preHandshake.isRxFresh(now))
+    }
+
+    @Test
+    fun rxFreshnessTracksTheHeartbeatScheduleAndExpiresWithoutMoreFrames() {
+        val rx = 1_000_000L
+        val st = GaiaState(connected = true, handshakeOk = true, linkAlive = true, lastRxAt = rx)
+        assertEquals(1L, st.rxFreshForMs(rx + 65_000L))
+        assertFalse(st.isRxFresh(rx + 65_001L))
+        assertTrue(st.isRxFresh(rx + 120_000L, background = true))
+        assertTrue(st.isRxFresh(rx + 180_000L, background = true))
+        assertEquals(1L, st.rxFreshForMs(rx + 245_000L, background = true))
+        assertFalse(st.isRxFresh(rx + 245_001L, background = true))
+    }
+
+    @Test
+    fun foregroundProbePreservesBackgroundDataOnlyUntilItsReplyDeadline() {
+        val now = 1_000_000L
+        val st = GaiaState(connected = true, handshakeOk = true, linkAlive = true,
+            lastRxAt = now - 120_000L, lastProbeAt = now)
+        val ack = HeartbeatBackoffPolicy.PROBE_ACK_WINDOW_MS
+        assertEquals(ack, st.rxFreshForMs(now))
+        assertFalse(st.isRxFresh(now + ack))
+        assertFalse(st.isRxFresh(now + ack, background = true))
+        assertTrue(st.copy(lastRxAt = now + 200L).isRxFresh(now + ack))
+        assertFalse(st.copy(lastRxAt = now - 300_000L).isRxFresh(now))
+        assertFalse(st.copy(linkAlive = false).isRxFresh(now))
     }
 
     @Test

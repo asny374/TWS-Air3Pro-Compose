@@ -72,7 +72,7 @@ jobs:
             echo "::error::Missing KEYSTORE_BASE64 or KEYSTORE_PASS secret; refusing to build unsigned release APK."
             exit 1
           fi
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.jks"
           test -s "$RUNNER_TEMP/release.jks"
 
       - name: Build Signed Release APK

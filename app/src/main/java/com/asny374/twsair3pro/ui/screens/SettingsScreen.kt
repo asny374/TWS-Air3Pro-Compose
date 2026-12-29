@@ -244,6 +244,11 @@ fun SettingsScreen(
             SectionCard("自定义刷新参数") {
                 DevRefreshSlider(ctx, vm, tick, "状态变化节流间隔", RefreshCfg.K_THROTTLE, 800, 0, 5000, 100, "ms")
                 DevRefreshSlider(ctx, vm, tick, "小部件刷新间隔", RefreshCfg.K_WIDGET, 300, 30, 1800, 30, "秒")
+                Text(
+                    text = "自定义间隔仅在应用进程运行时生效。进程被系统回收后，小部件会在系统下次更新时显示上次记录。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 DevRefreshSlider(ctx, vm, tick, "连接批查询间隔", RefreshCfg.K_BATCH, 0, 0, 500, 25, "ms")
                 DevRefreshSlider(ctx, vm, tick, "电量轮询间隔（0=关）", RefreshCfg.K_BATPOLL, 0, 0, 600, 30, "秒")
                 Spacer(Modifier.height(6.dp))

@@ -1,3 +1,4 @@
 -keep class com.asny374.twsair3pro.ui.MainActivity { *; }
 -keep class com.asny374.twsair3pro.bluetooth.ConnService { *; }
+-keep class com.asny374.twsair3pro.bluetooth.AclWakeReceiver { *; }
 -keep class com.asny374.twsair3pro.widget.TwsWidget { *; }
