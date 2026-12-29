@@ -140,4 +140,48 @@ class ReconnectPolicyTest {
         assertTrue(GaiaClient.shouldHandleAclDevice("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF", "11:22:33:44:55:66"))
         assertFalse(GaiaClient.shouldHandleAclDevice("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:FF"))
     }
+
+    @Test
+    fun repeatedShortSuccessfulSessionsResetAttemptWithoutTriggering60sDelay() {
+        val engine = ReconnectBudgetEngine()
+        var now = 3_000_000L
+        // 模拟日常 6 次短时听歌（每次连接成功稳定 15s 后收盒，间隔 2 分钟再开盖）
+        for (i in 1..6) {
+            val dec = engine.requestAclConnect(now, background = true)
+            assertTrue(dec is ReconnectBudgetEngine.Decision.Proceed)
+            assertEquals("第 $i 次正常开盖不应陷入 60s 退避", 0L, (dec as ReconnectBudgetEngine.Decision.Proceed).delayMs)
+            // 稳定连接 15s 后清零失败计数
+            now += 15_000L
+            engine.onStableConnected(now)
+            now += 120_000L
+        }
+        assertFalse(engine.isBudgetExhausted())
+    }
+
+    @Test
+    fun fastFirstRetryAndOsOnlineReconnectStayWithinHourlyCap() {
+        val engine = ReconnectBudgetEngine()
+        val now = 4_000_000L
+        // 刚开盖 ACL 在线且首连失败 -> 2s 快速补连而非 60s
+        val fast = engine.requestScheduledReconnect(now, background = true, fastFirstRetry = true)
+        assertTrue(fast is ReconnectBudgetEngine.Decision.Proceed)
+        assertEquals(2_000L, (fast as ReconnectBudgetEngine.Decision.Proceed).delayMs)
+
+        // 此前耳机在盒内耗尽 5 次尝试后，用户切回前台且系统确认耳机已在线 -> 放行立即直连
+        val exhausted = ReconnectBudgetEngine(
+            initialAttempt = ReconnectBudgetEngine.MAX_ATTEMPTS,
+            initialExhaustedAt = now - 30_000L
+        )
+        val online = exhausted.requestAutoConnect(now, allowCooldownRelease = true, deviceOnlineInOs = true)
+        assertTrue(online is ReconnectBudgetEngine.Decision.Proceed)
+        assertEquals(0L, (online as ReconnectBudgetEngine.Decision.Proceed).delayMs)
+
+        // 但若 1 小时 20 次上限已满，即使在线也必须拦截防死循环
+        val rateLimited = ReconnectBudgetEngine(
+            initialAttempt = 0,
+            initialExhaustedAt = 0L,
+            initialHistory = (0 until ReconnectBudgetEngine.MAX_PER_HOUR).map { now - 5_000L - it * 1_000L }
+        )
+        assertTrue(rateLimited.requestAutoConnect(now, allowCooldownRelease = true, deviceOnlineInOs = true) is ReconnectBudgetEngine.Decision.Stop)
+    }
 }

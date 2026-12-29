@@ -82,16 +82,23 @@ internal class GaiaVersionNegotiator(private val store: Store) {
         return activeHandshakeVer
     }
 
-    /** 握手成功：按 MAC 保存协商确认的帧版本与分层标志（若传入帧版本与当前在途尝试不匹配则返回 false）。 */
+    /**
+     * 握手成功：按 MAC 保存协商确认的发包版本与分层标志。
+     * 实机协议特征（iQOO TWS Air3 Pro）：手机以 v4 发 768 握手时，耳机正常接受并以 v3 帧头回包（FF 03 ... 83 00 00 03 ...），
+     * 属于合法的协议向下协商，必须放行并保留本次成功的发包版本（activeHandshakeVer）。
+     */
     @Synchronized
     fun onHandshakeSuccess(mac: String, responseFrameVer: Int, manualPolicy: Int = sessionManualPolicy): Boolean {
+        if (responseFrameVer != 3 && responseFrameVer != 4) return false
+        val accepted = responseFrameVer in triedHandshakeVers ||
+            (responseFrameVer == 3 && 4 in triedHandshakeVers)
+        if (!accepted) return false
         val m = normMac(mac.ifEmpty { activeMac })
-        val confirmedVer = if (responseFrameVer == 3 || responseFrameVer == 4) responseFrameVer else activeHandshakeVer
-        if (confirmedVer !in triedHandshakeVers) return false
-        activeHandshakeVer = confirmedVer
-        activeLayeredQueries = if (sessionManualPolicy == 1 || confirmedVer == 3) false else activeLayeredQueries
+        // 保留实际被耳机接受的出站握手版本（例如发 v4 回 v3 时，下次仍发 v4；若是超时降级到 v3 后才通，则保存 v3）
+        val confirmedSendVer = activeHandshakeVer
+        activeLayeredQueries = if (sessionManualPolicy == 1 || confirmedSendVer == 3) false else activeLayeredQueries
         if (m.isNotEmpty()) {
-            store.putInt(hsKey(m), confirmedVer)
+            store.putInt(hsKey(m), confirmedSendVer)
             store.putInt(layeredKey(m), if (activeLayeredQueries) 1 else 0)
             if (activeLayeredQueries) store.remove(layeredAtKey(m))
         }
@@ -229,6 +236,7 @@ internal object GaiaInboundGate {
             587 -> 8
             525, 515, 523, 593, 594, 595, 516, 517, 544, 581, 585, 588, 629 -> 2
             541, 16387 -> 1
+            1289 -> 0 // 耳机主动请求时间同步（0x8509）可为 0 字节载荷
             else -> if (isResp) 1 else 1
         }
     }

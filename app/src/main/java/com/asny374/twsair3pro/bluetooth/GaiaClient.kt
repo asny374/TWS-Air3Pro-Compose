@@ -2,9 +2,12 @@ package com.asny374.twsair3pro.bluetooth
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothSocket
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -351,7 +354,7 @@ class GaiaClient private constructor(context: Context) {
     private val ACL_CONNECTED = 1
     private val ACL_DISCONNECTED = 2
 
-    @Volatile private var appForeground = true
+    @Volatile private var appForeground = false
     @Volatile private var lastAclAt = 0L
     private var lastAclEventKey = ""
     private var lastAclEventAt = 0L
@@ -375,11 +378,15 @@ class GaiaClient private constructor(context: Context) {
         prefs.getString("cacheDevName", "").orEmpty().takeIf { it.isNotBlank() }?.let { recordSensitiveName(it) }
         targetMac.takeIf { it.isNotBlank() }?.let { recordSensitiveMac(it) }
         try {
-            // 条目 4：ACTION_ACL_CONNECTED 统一由 Manifest 的 AclWakeReceiver 单独处理，不再双份并存
+            // 进程存活期间由单一动态接收器毫秒级响应 ACL + A2DP/HFP 已连接事件；
+            // AclWakeReceiver 在 GaiaClient.peek() != null 时直接退出，保持绝对互斥无重复触发
             val f = IntentFilter().apply {
                 addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+                addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
                 addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
                 addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+                addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+                addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
             }
             val recv = object : BroadcastReceiver() {
                 override fun onReceive(c: Context, i: Intent) = handleAclIntent(i)
@@ -639,18 +646,33 @@ class GaiaClient private constructor(context: Context) {
     /**
      * 统一的自动连接入口（条目 1、3）：冷启动 autoConnectLast、回前台、蓝牙重开均必须走此入口，
      * 严格受重连预算与 1 小时频控约束并持久化计数，彻底消除绕过预算的漏洞。
+     * 当 interruptBackoff=true（如用户切回前台）时，打断正在休眠的长后台退避定时器立即发起连接。
      */
-    fun requestAutoConnect(why: String, allowCooldownRelease: Boolean = true): Boolean {
+    fun requestAutoConnect(
+        why: String,
+        allowCooldownRelease: Boolean = true,
+        interruptBackoff: Boolean = false
+    ): Boolean {
         if (!hasBtConnectPermission()) return false
-        if (!isBluetoothEnabled() || isManualDisconnect() || st.connected || st.connecting || st.reconnecting) {
+        if (!isBluetoothEnabled() || isManualDisconnect() || st.connected || st.connecting) {
+            return false
+        }
+        if (st.reconnecting && !interruptBackoff) {
             return false
         }
         val dev: BluetoothDevice
         synchronized(this) {
-            if (st.connected || st.connecting || st.reconnecting || isManualDisconnect()) return false
+            if (st.connected || st.connecting || isManualDisconnect()) return false
+            if (st.reconnecting && !interruptBackoff) return false
             dev = resolveLastDeviceLocked() ?: return false
+            val onlineInOs = probeDeviceAclConnected(dev) == true
+            if (onlineInOs) aclState = ACL_CONNECTED
             val now = System.currentTimeMillis()
-            val decision = budgetEngine.requestAutoConnect(now, allowCooldownRelease = allowCooldownRelease)
+            val decision = budgetEngine.requestAutoConnect(
+                now = now,
+                allowCooldownRelease = allowCooldownRelease,
+                deviceOnlineInOs = onlineInOs
+            )
             persistBudgetLocked()
             when (decision) {
                 is ReconnectBudgetEngine.Decision.Stop -> {
@@ -659,7 +681,11 @@ class GaiaClient private constructor(context: Context) {
                     return false
                 }
                 is ReconnectBudgetEngine.Decision.Proceed -> {
-                    log("自动连接（$why）：允许发起（attempt=${decision.attempt}/${ReconnectBudgetEngine.MAX_ATTEMPTS}）")
+                    if (st.reconnecting) {
+                        aclReconnectJob?.cancel()
+                        _state.update { it.copy(reconnecting = false) }
+                    }
+                    log("自动连接（$why${if (onlineInOs) "·蓝牙已在线" else ""}）：允许发起（attempt=${decision.attempt}/${ReconnectBudgetEngine.MAX_ATTEMPTS}）")
                 }
             }
         }
@@ -749,7 +775,7 @@ class GaiaClient private constructor(context: Context) {
             startHeartbeat(reconnectGen.get(), resetFails = false)
             return
         }
-        requestAutoConnect("回前台", allowCooldownRelease = true)
+        requestAutoConnect("回前台", allowCooldownRelease = true, interruptBackoff = true)
     }
 
     private fun screenOn(): Boolean = try {
@@ -800,6 +826,16 @@ class GaiaClient private constructor(context: Context) {
                     }
                 }
                 notifyWidget()
+                // 系统蓝牙重新打开后稍等 1.5s 尝试自动回连（若耳机已自动连上 A2DP/ACL）
+                if (!isManualDisconnect() && (appForeground || fgService())) {
+                    val gen = reconnectGen.get()
+                    scope.launch {
+                        delay(1_500L)
+                        if (gen == reconnectGen.get() && !st.connected && !st.connecting && !isManualDisconnect()) {
+                            requestAutoConnect("蓝牙重新开启", allowCooldownRelease = true)
+                        }
+                    }
+                }
             }
             return
         }
@@ -810,8 +846,16 @@ class GaiaClient private constructor(context: Context) {
             i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
         } ?: return
         val mac = d.address
+        val isProfileAction = BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED == i.action ||
+            BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED == i.action
+        val profileState = if (isProfileAction) {
+            i.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED)
+        } else -1
+        // 音频 Profile 仅响应 STATE_CONNECTED，避免前置 STATE_CONNECTING 触发 1500ms 去重吞掉真正的已连接事件
+        if (isProfileAction && profileState != BluetoothProfile.STATE_CONNECTED) return
+
         synchronized(this) {
-            val key = "${i.action}|$mac"
+            val key = "${i.action}|$mac|$profileState"
             val nowMs = System.currentTimeMillis()
             if (key == lastAclEventKey && nowMs - lastAclEventAt < 1500L) return
             lastAclEventKey = key
@@ -861,19 +905,29 @@ class GaiaClient private constructor(context: Context) {
             onPermissionRevoked()
             return
         }
-        if (BluetoothDevice.ACTION_ACL_CONNECTED == i.action) {
+        val isProfileConnected = (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED == i.action ||
+            BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED == i.action) &&
+            i.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED) ==
+            BluetoothProfile.STATE_CONNECTED
+
+        if (BluetoothDevice.ACTION_ACL_CONNECTED == i.action || isProfileConnected) {
             aclState = ACL_CONNECTED
             val now = System.currentTimeMillis()
-            if (now - lastAclAt < 2000L) return
-            lastAclAt = now
             val background = !appForeground || !screenOn()
             if (!fgService() && background) {
-                log("ACL 已连接但保活开关已关闭且处于后台，跳过自动连接")
+                log("蓝牙设备已连接但保活开关已关闭且处于后台，跳过自动连接")
                 return
             }
             if (isManualDisconnect() || st.connected || st.connecting) return
+            // A2DP/HFP 已连接说明耳机音频与 GAIA 服务已完全就绪：可打断 800ms 缓冲或长退避立即直连
+            if (!isProfileConnected && now - lastAclAt < 2000L) return
+            lastAclAt = now
             val decision = synchronized(this) {
-                val dec = budgetEngine.requestAclConnect(now, background)
+                val dec = if (isProfileConnected) {
+                    budgetEngine.requestAutoConnect(now, allowCooldownRelease = true, deviceOnlineInOs = true)
+                } else {
+                    budgetEngine.requestAclConnect(now, background)
+                }
                 persistBudgetLocked()
                 dec
             }
@@ -894,13 +948,17 @@ class GaiaClient private constructor(context: Context) {
                     notifyWidget()
                 }
                 is ReconnectBudgetEngine.Decision.Proceed -> {
-                    if (decision.delayMs <= 0L) {
-                        // 条目 2：不在此处提前拉起 FGS，由 connect() 先置 connecting=true 再拉起，杜绝 FGS 自停竞态
-                        log("ACL 已连接，耳机回来，立即发起连接（attempt=${decision.attempt}/${ReconnectBudgetEngine.MAX_ATTEMPTS}）")
+                    if (isProfileConnected) {
+                        aclReconnectJob?.cancel()
+                        log("音频通道（A2DP/HFP）已连上，立即发起 GAIA 连接（attempt=${decision.attempt}/${ReconnectBudgetEngine.MAX_ATTEMPTS}）")
                         connect(d, byUser = false, budgetAccounted = true)
+                    } else if (decision.delayMs <= 0L) {
+                        // 原始 ACL 刚连上时耳机 GAIA SPP 通道常需 ~800ms 初始化，微等 800ms 大幅提高首连成功率（若 A2DP 先到会提前触发）
+                        log("ACL 已连接，800ms 后发起首连（等待耳机 GAIA 通道就绪，attempt=${decision.attempt}/${ReconnectBudgetEngine.MAX_ATTEMPTS}）")
+                        deferAclConnect(d, 800L, decision.attempt, settleOnly = true)
                     } else {
                         log("ACL 抖动退避：${decision.delayMs / 1000}s 后发起第 ${decision.attempt} 次重连")
-                        deferAclConnect(d, decision.delayMs, decision.attempt)
+                        deferAclConnect(d, decision.delayMs, decision.attempt, settleOnly = false)
                     }
                 }
             }
@@ -959,18 +1017,18 @@ class GaiaClient private constructor(context: Context) {
         }
     }
 
-    private fun deferAclConnect(d: BluetoothDevice, delayMs: Long, attempt: Int) {
+    private fun deferAclConnect(d: BluetoothDevice, delayMs: Long, attempt: Int, settleOnly: Boolean = false) {
         val gen = reconnectGen.get()
         aclReconnectJob?.cancel()
         _state.update {
             it.copy(
                 reconnecting = true,
-                statusText = "重连中…（${delayMs / 1000}s 后第 $attempt 次）"
+                statusText = if (settleOnly) "正在连接…" else "重连中…（${delayMs / 1000}s 后第 $attempt 次）"
             )
         }
         notifyWidget()
         aclReconnectJob = scope.launch {
-            delay(delayMs.coerceAtLeast(500L))
+            delay(delayMs.coerceAtLeast(300L))
             if (gen != reconnectGen.get() || aclState == ACL_DISCONNECTED || isManualDisconnect() ||
                 st.connected || st.connecting
             ) {
@@ -1507,7 +1565,8 @@ class GaiaClient private constructor(context: Context) {
                 return
             }
             val now = System.currentTimeMillis()
-            val decision = budgetEngine.requestScheduledReconnect(now, background)
+            val fastFirstRetry = aclState == ACL_CONNECTED && lastAclAt > 0L && (now - lastAclAt < 6_000L)
+            val decision = budgetEngine.requestScheduledReconnect(now, background, fastFirstRetry = fastFirstRetry)
             persistBudgetLocked()
             when (decision) {
                 is ReconnectBudgetEngine.Decision.Stop -> {
@@ -1986,12 +2045,12 @@ class GaiaClient private constructor(context: Context) {
                         }
                     }
                 } else {
-                    handshakeTimeoutJob?.cancel()
-                    handshakeSeq++
                     if (!versionNegotiator.onHandshakeSuccess(targetMac, ver)) {
                         log("忽略与当前握手尝试不匹配的迟到 768 响应 v$ver")
                         return
                     }
+                    handshakeTimeoutJob?.cancel()
+                    handshakeSeq++
                     heartbeatPolicy.onValidRx()
                     lastRespAt[cmd] = now
                     pendingQuery.keys.removeAll { it.startsWith("$gen:$cmd:") }
@@ -2036,10 +2095,12 @@ class GaiaClient private constructor(context: Context) {
                             }
                         }
                         scope.launch {
-                            delay(300_000L)
+                            delay(15_000L)
                             synchronized(this@GaiaClient) {
                                 if (gen == reconnectGen.get() && usable()) {
-                                    resetBudgetLocked("稳定连接5分钟", false)
+                                    budgetEngine.onStableConnected(System.currentTimeMillis())
+                                    persistBudgetLocked()
+                                    log("稳定连接 15s，已清零失败重连计数（保留 1 小时频控）")
                                 }
                             }
                         }

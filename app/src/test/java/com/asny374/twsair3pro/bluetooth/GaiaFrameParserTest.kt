@@ -171,6 +171,43 @@ class GaiaFrameParserTest {
     }
 
     @Test
+    fun parsesRealIqooAir3ProV4HandshakeWithV3ReplyAndZeroPayloadTimeSync() {
+        // 真机抓包：手机发 v4 768，耳机正常回 v3 768（FF 03 00 04 00 0A 83 00 00 03 03 01）
+        val realReply = byteArrayOf(
+            0xFF.toByte(), 0x03, 0x00, 0x04,
+            0x00, 0x0A, 0x83.toByte(), 0x00,
+            0x00, 0x03, 0x03, 0x01
+        )
+        val res = GaiaClient.extractFramesDetailed(realReply)
+        assertEquals(1, res.frames.size)
+        val frame = res.frames[0]
+        assertEquals(3, frame.ver)
+        assertEquals(10, frame.vendor)
+        assertEquals(768 or 0x8000, frame.cmd)
+
+        val store = MemoryStore()
+        val neg = GaiaVersionNegotiator(store)
+        val mac = "AA:BB:CC:DD:F2:18"
+        assertEquals(4, neg.beginSession(mac, manualPolicy = 0))
+        // 入站门禁放行握手前 v3 768 回包
+        assertTrue(
+            GaiaInboundGate.validate(frame.ver, frame.vendor, frame.cmd, frame.payload, handshakeOk = false, neg.allowedInboundVersions(false))
+                is GaiaInboundGate.Verdict.Accept
+        )
+        // 协商器接受 v4 握手收到的 v3 回包，保留出站 v4 并放行入站 v3/v4
+        assertTrue(neg.onHandshakeSuccess(mac, responseFrameVer = frame.ver))
+        assertEquals(4, neg.versionFor(768))
+        assertEquals(4, neg.versionFor(519))
+        assertEquals(setOf(3, 4), neg.allowedInboundVersions(handshakeOk = true))
+
+        // 耳机主动时间同步请求 0x8509 (cmd=1289) 的 0 字节载荷在握手后必须放行
+        assertTrue(
+            GaiaInboundGate.validate(3, 27, 0x8509, ByteArray(0), handshakeOk = true, neg.allowedInboundVersions(true))
+                is GaiaInboundGate.Verdict.Accept
+        )
+    }
+
+    @Test
     fun parsesMacBytesRoundTrip() {
         val b = GaiaClient.macBytes("AA:BB:CC:01:02:FF")!!
         assertEquals("AA:BB:CC:01:02:FF", GaiaClient.macStr(b, 0))

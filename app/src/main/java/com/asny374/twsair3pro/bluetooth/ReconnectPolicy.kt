@@ -125,23 +125,32 @@ internal class ReconnectBudgetEngine(
     /**
      * 申请一次非手动自动连接（冷启动 / onResume / 进程恢复）：
      * 与 ACL/定时重连共享同一套预算与小时频控，杜绝 autoConnectLast 绕过预算。
+     * 若系统已确认耳机当前处于蓝牙在线态（deviceOnlineInOs = true），允许绕过此前耳机在盒时累积的尝试耗尽状态，仍严守 1 小时频控。
      */
-    fun requestAutoConnect(now: Long, allowCooldownRelease: Boolean): Decision {
-        if (attempt >= MAX_ATTEMPTS) {
-            if (!allowCooldownRelease || !tryReleaseOneAfterCooldown(now)) {
-                if (exhaustedAt == 0L) exhaustedAt = now
-                return Decision.Stop(
-                    reason = "自动连接预算已耗尽（$attempt/$MAX_ATTEMPTS），需点连接重试",
-                    uiStatus = "重连次数用完，请点连接重试"
-                )
-            }
-        }
+    fun requestAutoConnect(
+        now: Long,
+        allowCooldownRelease: Boolean,
+        deviceOnlineInOs: Boolean = false
+    ): Decision {
         if (isRateLimitReached(now)) {
             if (exhaustedAt == 0L) exhaustedAt = now
             return Decision.Stop(
                 reason = "1小时重连次数达上限（$MAX_PER_HOUR 次），暂停自动连接",
                 uiStatus = "重连太频繁，已暂停自动重连"
             )
+        }
+        if (attempt >= MAX_ATTEMPTS) {
+            if (deviceOnlineInOs) {
+                attempt = 0
+                exhaustedAt = 0L
+                flapDetected = false
+            } else if (!allowCooldownRelease || !tryReleaseOneAfterCooldown(now)) {
+                if (exhaustedAt == 0L) exhaustedAt = now
+                return Decision.Stop(
+                    reason = "自动连接预算已耗尽（$attempt/$MAX_ATTEMPTS），需点连接重试",
+                    uiStatus = "重连次数用完，请点连接重试"
+                )
+            }
         }
         attempt++
         if (attempt >= MAX_ATTEMPTS) exhaustedAt = now
@@ -152,8 +161,14 @@ internal class ReconnectBudgetEngine(
 
     /**
      * 申请一次断连后的定时自动重连（递增退避，预算耗尽直接 Stop）。
+     * 当刚开盖触发首连因耳机 GAIA 服务未就绪失败（fastFirstRetry = true 且尚未达多次失败）时，
+     * 允许一次 2 秒快速补连，避免在后台直接陷入 60 秒长等待。
      */
-    fun requestScheduledReconnect(now: Long, background: Boolean): Decision {
+    fun requestScheduledReconnect(
+        now: Long,
+        background: Boolean,
+        fastFirstRetry: Boolean = false
+    ): Decision {
         if (attempt >= MAX_ATTEMPTS) {
             if (exhaustedAt == 0L) exhaustedAt = now
             return Decision.Stop(
@@ -168,13 +183,29 @@ internal class ReconnectBudgetEngine(
                 uiStatus = "重连太频繁，已暂停自动重连"
             )
         }
+        val wasFirst = attempt <= 1
         attempt++
         if (attempt >= MAX_ATTEMPTS) exhaustedAt = now
         history.addLast(now)
         lastAttemptAt = now
+        if (fastFirstRetry && wasFirst) {
+            return Decision.Proceed(attempt = attempt, delayMs = 2_000L)
+        }
         val baseDelay = BACKOFF_MS[(attempt - 1).coerceIn(0, BACKOFF_MS.lastIndex)]
         val delayMs = if (background) maxOf(baseDelay, BG_MIN_DELAY_MS) else baseDelay
         return Decision.Proceed(attempt = attempt, delayMs = delayMs)
+    }
+
+    /**
+     * 连接成功并稳定保持一段时间（如 15s）后，立即清零失败计数与抖动标记，
+     * 但保留 1 小时频控历史（20次/h），确保日常短时听歌反复开合盖不会误耗尽预算或触发 60s 退避。
+     */
+    fun onStableConnected(now: Long) {
+        attempt = 0
+        exhaustedAt = 0L
+        lastBudgetResetAt = now
+        lastAclDisconnectAt = 0L
+        flapDetected = false
     }
 
     /** 冷却期满时仅放行一次试探（不会无限重置）。 */

@@ -2,7 +2,10 @@ package com.asny374.twsair3pro.bluetooth
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -10,17 +13,26 @@ import android.content.pm.PackageManager
 import android.os.Build
 
 /**
- * 唯一的 ACTION_ACL_CONNECTED 接收器（条目 3、4）：
- * - 已与 GaiaClient 动态接收器合并（GaiaClient 不再重复注册 ACTION_ACL_CONNECTED），避免进程存活时双份并存；
- * - 统一按 targetMac + lastMac 口径过滤（切换新耳机尚未握手完成时也能正确匹配）；
- * - 尊重保活开关：用户关闭保活且应用在后台/冷启动时不自动拉起连接；
- * - 校验已配对状态与底层 ACL 真实连接态，防止其他应用伪造显式 Intent 消耗重连预算。
+ * 进程被杀后的静态蓝牙唤醒接收器（支持 ACL_CONNECTED / A2DP / HFP 已连接事件）：
+ * - 与 GaiaClient 动态接收器互斥：若进程已存活（GaiaClient.peek() != null），立即返回交由动态接收器秒级处理，杜绝双份重复响应；
+ * - 严格按 targetMac + lastMac 与已配对状态过滤，连接其他任何蓝牙设备不初始化客户端、不拉起服务；
+ * - 尊重保活开关：用户关闭保活时不自动后台唤醒。
  */
 class AclWakeReceiver : BroadcastReceiver() {
 
     @SuppressLint("MissingPermission")
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != BluetoothDevice.ACTION_ACL_CONNECTED) return
+        val action = intent?.action ?: return
+        val isAcl = action == BluetoothDevice.ACTION_ACL_CONNECTED
+        val isProfileConnected = (action == BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED ||
+            action == BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED) &&
+            intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED) ==
+            BluetoothProfile.STATE_CONNECTED
+        if (!isAcl && !isProfileConnected) return
+
+        // 进程存活时由 GaiaClient 单一动态接收器直接处理，避免重复接收与静态广播延迟
+        if (GaiaClient.peek() != null) return
+
         if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             return
         }
@@ -33,16 +45,9 @@ class AclWakeReceiver : BroadcastReceiver() {
 
         val prefs = context.applicationContext.getSharedPreferences("tws", Context.MODE_PRIVATE)
         if (prefs.getBoolean("manualDisconnect", false)) return
+        if (!prefs.getBoolean("fgService", true)) return
 
-        val existing = GaiaClient.peek()
-        val fgServiceOn = prefs.getBoolean("fgService", true)
-        val appInForeground = existing?.isAppForeground() == true
-        if (!fgServiceOn && !appInForeground) {
-            return
-        }
-
-        val targetMac = existing?.currentTargetMac().orEmpty()
-            .ifBlank { prefs.getString("targetMac", "").orEmpty() }
+        val targetMac = prefs.getString("targetMac", "").orEmpty()
         val lastMac = prefs.getString("lastMac", "").orEmpty()
         if (!GaiaClient.shouldHandleAclDevice(targetMac = targetMac, lastMac = lastMac, incomingMac = dev.address)) {
             return
@@ -54,9 +59,6 @@ class AclWakeReceiver : BroadcastReceiver() {
             false
         }
         if (!bonded) return
-
-        // 反伪造校验：若系统 API 明确返回该设备当前未处于 ACL 连接态，拒绝伪造广播
-        if (GaiaClient.probeDeviceAclConnected(dev) == false) return
 
         GaiaClient.get(context).handleAclIntent(intent)
     }
