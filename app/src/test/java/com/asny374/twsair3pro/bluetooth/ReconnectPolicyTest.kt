@@ -8,40 +8,71 @@ import org.junit.Test
 class ReconnectPolicyTest {
 
     @Test
-    fun aclFlappingHitsBudgetCapWithIncreasingBackoffAndStops() {
+    fun aclFlappingDoesNotDoubleChargeAndHitsExactlyFiveRealAttempts() {
         val engine = ReconnectBudgetEngine()
         var now = 1_000_000L
 
-        // 1st clean ACL connect: immediate (0ms)
+        // 1st clean ACL connect: immediate (0ms), attempt=1
         val d1 = engine.requestAclConnect(now, background = false)
         assertTrue(d1 is ReconnectBudgetEngine.Decision.Proceed)
         assertEquals(1, (d1 as ReconnectBudgetEngine.Decision.Proceed).attempt)
         assertEquals(0L, d1.delayMs)
 
-        // Rapid ACL disconnect after 5s consumes flap budget -> attempt becomes 2
+        // Rapid ACL disconnect marks flap for backoff WITHOUT double-charging attempt
         now += 5_000L
         assertTrue(engine.onAclDisconnect(now, wasConnectingOrShortLive = true))
-        assertEquals(2, engine.attempt)
+        assertEquals(1, engine.attempt)
 
-        // Subsequent ACL connects must strictly back off and stop at MAX_ATTEMPTS
+        // Remaining 4 real ACL connects (attempts 2, 3, 4, 5) strictly back off: 15s -> 30s -> 60s -> 120s
         val delays = mutableListOf<Long>()
-        for (k in 0 until 8) {
+        var stops = 0
+        for (k in 0 until 7) {
             now += 4_000L
             when (val dec = engine.requestAclConnect(now, background = false)) {
                 is ReconnectBudgetEngine.Decision.Proceed -> delays.add(dec.delayMs)
                 is ReconnectBudgetEngine.Decision.Stop -> {
+                    stops++
                     assertTrue(dec.uiStatus.contains("重连次数用完"))
                 }
             }
         }
-        // Only 3 more proceeds (attempts 3, 4, 5), then hard stop
-        assertEquals(listOf(30_000L, 60_000L, 120_000L), delays)
+        assertEquals(listOf(15_000L, 30_000L, 60_000L, 120_000L), delays)
+        assertEquals(3, stops)
         assertTrue(engine.isBudgetExhausted())
 
-        // Additional ACL flapping after exhaustion MUST stay stopped
-        now += 3_000L
-        val after = engine.requestAclConnect(now, background = false)
-        assertTrue(after is ReconnectBudgetEngine.Decision.Stop)
+        // After 10-minute cooldown, ACL path releases ONE probe attempt (no permanent Stop next day)
+        now += ReconnectBudgetEngine.COOLDOWN_MS + 1_000L
+        val afterCooldown = engine.requestAclConnect(now, background = false)
+        assertTrue(afterCooldown is ReconnectBudgetEngine.Decision.Proceed)
+        assertEquals(ReconnectBudgetEngine.MAX_ATTEMPTS, (afterCooldown as ReconnectBudgetEngine.Decision.Proceed).attempt)
+
+        // Immediately afterwards it is exhausted again until next cooldown
+        now += 2_000L
+        assertTrue(engine.requestAclConnect(now, background = false) is ReconnectBudgetEngine.Decision.Stop)
+    }
+
+    @Test
+    fun autoConnectLastRespectsBudgetAndPersistedHourlyRateLimit() {
+        val now = 5_000_000L
+        // Restore 20 timestamps from the last hour (simulating process kill + restart)
+        val persistedHistory = (0 until ReconnectBudgetEngine.MAX_PER_HOUR).map { now - 10_000L - it * 1_000L }
+        val engine = ReconnectBudgetEngine(initialAttempt = 0, initialExhaustedAt = 0L, initialHistory = persistedHistory)
+
+        // Hourly rate limit survives process restart and blocks autoConnectLast
+        val blocked = engine.requestAutoConnect(now, allowCooldownRelease = true)
+        assertTrue(blocked is ReconnectBudgetEngine.Decision.Stop)
+        assertTrue((blocked as ReconnectBudgetEngine.Decision.Stop).uiStatus.contains("频繁"))
+
+        // Exhausted budget also blocks autoConnectLast within cooldown
+        val exhausted = ReconnectBudgetEngine(
+            initialAttempt = ReconnectBudgetEngine.MAX_ATTEMPTS,
+            initialExhaustedAt = now - 60_000L
+        )
+        assertTrue(exhausted.requestAutoConnect(now, allowCooldownRelease = true) is ReconnectBudgetEngine.Decision.Stop)
+
+        // Exported history prunes entries older than 1 hour
+        val exported = engine.exportHistory(now + 3_700_000L)
+        assertTrue(exported.isEmpty())
     }
 
     @Test
@@ -58,52 +89,42 @@ class ReconnectPolicyTest {
         }
         assertEquals(listOf(5_000L, 15_000L, 30_000L, 60_000L, 120_000L), fgDelays)
 
-        // Background floor enforces >= 60s
         val bgEngine = ReconnectBudgetEngine()
         val bg1 = bgEngine.requestScheduledReconnect(now, background = true) as ReconnectBudgetEngine.Decision.Proceed
         assertEquals(60_000L, bg1.delayMs)
     }
 
     @Test
-    fun heartbeatBackoffStretchesOvernightAndDeclaresDeadAfterThreeFails() {
+    fun heartbeatBackoffStretchesOvernightAndHandlesProbeSendFailure() {
         val policy = HeartbeatBackoffPolicy()
         var now = 10_000_000L
         val lastRx = now
 
-        // Background sleep interval must never be 5s
         val idleAction = policy.evaluate(now + 10_000L, lastRx, background = true)
         assertTrue(idleAction is HeartbeatBackoffPolicy.Action.Sleep)
         assertTrue((idleAction as HeartbeatBackoffPolicy.Action.Sleep).delayMs >= 60_000L)
 
-        // Probe 1 at +180s
+        // Probe 1 at +180s -> no reply after 5s -> fail #1, backoff 60s
         now = lastRx + 180_000L
-        val p1 = policy.evaluate(now, lastRx, background = true)
-        assertTrue(p1 is HeartbeatBackoffPolicy.Action.SendProbe)
-        // No reply after 5s -> fail #1, backoff 60s
+        assertTrue(policy.evaluate(now, lastRx, background = true) is HeartbeatBackoffPolicy.Action.SendProbe)
         now += HeartbeatBackoffPolicy.PROBE_ACK_WINDOW_MS
         val f1 = policy.evaluate(now, lastRx, background = true)
         assertTrue(f1 is HeartbeatBackoffPolicy.Action.MarkUnresponsive)
         assertEquals(60_000L, (f1 as HeartbeatBackoffPolicy.Action.MarkUnresponsive).nextBackoffMs)
 
-        // Probe 2 after 60s backoff
+        // Probe 2 send fails immediately -> fail #2, backoff 120s
         now += 60_000L
-        val p2 = policy.evaluate(now, lastRx, background = true)
-        assertTrue(p2 is HeartbeatBackoffPolicy.Action.SendProbe)
-        // No reply after 5s -> fail #2, backoff stretches to 120s
-        now += HeartbeatBackoffPolicy.PROBE_ACK_WINDOW_MS
-        val f2 = policy.evaluate(now, lastRx, background = true)
+        assertTrue(policy.evaluate(now, lastRx, background = true) is HeartbeatBackoffPolicy.Action.SendProbe)
+        val f2 = policy.onProbeSendFailed(now, background = true)
         assertTrue(f2 is HeartbeatBackoffPolicy.Action.MarkUnresponsive)
         assertEquals(120_000L, (f2 as HeartbeatBackoffPolicy.Action.MarkUnresponsive).nextBackoffMs)
 
-        // Probe 3 after 120s backoff -> fail #3 -> DeclareDead
+        // Probe 3 send fails -> fail #3 -> DeclareDead
         now += 120_000L
-        val p3 = policy.evaluate(now, lastRx, background = true)
-        assertTrue(p3 is HeartbeatBackoffPolicy.Action.SendProbe)
-        now += HeartbeatBackoffPolicy.PROBE_ACK_WINDOW_MS
-        val dead = policy.evaluate(now, lastRx, background = true)
+        assertTrue(policy.evaluate(now, lastRx, background = true) is HeartbeatBackoffPolicy.Action.SendProbe)
+        val dead = policy.onProbeSendFailed(now, background = true)
         assertTrue(dead is HeartbeatBackoffPolicy.Action.DeclareDead)
 
-        // Valid RX resets consecutive fails
         policy.onValidRx()
         assertEquals(0, policy.consecutiveProbeFails)
     }
@@ -115,5 +136,8 @@ class ReconnectPolicyTest {
         assertFalse(GaiaClient.shouldHandleAclDevice("", "", "AA:BB:CC:DD:EE:FF"))
         assertFalse(GaiaClient.shouldHandleAclDevice("AA:BB:CC:DD:EE:FF", "", null))
         assertTrue(GaiaClient.shouldHandleAclDevice("", "AA:BB:CC:DD:EE:FF", "aa:bb:cc:dd:ee:ff"))
+        // Switching to new targetMac takes precedence over old lastMac
+        assertTrue(GaiaClient.shouldHandleAclDevice("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF", "11:22:33:44:55:66"))
+        assertFalse(GaiaClient.shouldHandleAclDevice("11:22:33:44:55:66", "AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:FF"))
     }
 }

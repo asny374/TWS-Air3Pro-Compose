@@ -286,7 +286,8 @@ fun HomeScreen(
         }
 
         // ==================== 已连接：Hero 视觉电量仪表主卡 ====================
-        val stale = !st.usable || st.cachedBat
+        val rxFresh = st.isRxFresh()
+        val stale = !st.usable || st.cachedBat || !rxFresh
         val total = if (st.batL >= 0 && st.batR >= 0) minOf(st.batL, st.batR) else maxOf(st.batL, st.batR)
         val predMins = if (!stale) {
             UsageTracker.predictMinutes(ctx, st.batL, st.batR, st.noiseMode)
@@ -311,18 +312,19 @@ fun HomeScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         StatusPulseDot(
-                            color = if (st.linkAlive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                            pulsing = ui.animEnabled && st.usable
+                            color = if (st.linkAlive && rxFresh) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            pulsing = ui.animEnabled && st.usable && rxFresh
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = when {
                                 !st.linkAlive -> "链路无响应 · 电量可能陈旧"
+                                !rxFresh -> "已连接 · 同步中（数据可能陈旧）"
                                 st.cachedBat -> "已连接 · 刷新电量中"
                                 else -> "已连接 · 实时电量"
                             },
                             style = MaterialTheme.typography.labelLarge,
-                            color = if (st.linkAlive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            color = if (st.linkAlive && rxFresh) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -333,6 +335,7 @@ fun HomeScreen(
                         Text(
                             text = when {
                                 !st.linkAlive -> "链路异常"
+                                !rxFresh -> "等待同步"
                                 predMins >= 0 -> "约可用 ${UsageTracker.fmtDur(predMins * 60000L)}"
                                 else -> "续航学习中"
                             },
@@ -354,7 +357,7 @@ fun HomeScreen(
                     BatteryArcGauge(
                         label = "左耳",
                         subLabel = when {
-                            !st.linkAlive -> "陈旧"
+                            !st.linkAlive || !rxFresh -> "陈旧"
                             st.cachedBat -> "上次"
                             else -> null
                         },
@@ -366,7 +369,7 @@ fun HomeScreen(
                     BatteryArcGauge(
                         label = "右耳",
                         subLabel = when {
-                            !st.linkAlive -> "陈旧"
+                            !st.linkAlive || !rxFresh -> "陈旧"
                             st.cachedBat -> "上次"
                             else -> null
                         },
@@ -378,14 +381,14 @@ fun HomeScreen(
                     BatteryArcGauge(
                         label = "充电盒",
                         subLabel = when {
-                            !st.linkAlive -> if (st.batCase >= 0) "陈旧" else "待入盒"
+                            !st.linkAlive || !rxFresh -> if (st.batCase >= 0) "陈旧" else "待入盒"
                             st.batCaseLive -> "实时"
                             st.batCase >= 0 -> "上次"
                             else -> "待入盒"
                         },
                         percent = st.batCase,
-                        charging = st.usable && st.batCaseLive && (st.chargeBits and 4) != 0,
-                        dimmed = !st.usable || (!st.batCaseLive && st.batCase < 0),
+                        charging = st.usable && rxFresh && st.batCaseLive && (st.chargeBits and 4) != 0,
+                        dimmed = !st.usable || !rxFresh || (!st.batCaseLive && st.batCase < 0),
                         animate = ui.animEnabled
                     )
                 }
@@ -527,7 +530,9 @@ fun HomeScreen(
             }
         }
 
-        // ==================== 快捷开关双瓷砖（首页直达） ====================
+        // ==================== 快捷开关双瓷砖（首页直达，带链路新鲜度/陈旧标注） ====================
+        val lowLatStale = !st.usable || !rxFresh || st.lowLatencyConfirmedAt < st.handshakeAt
+        val wearStale = !st.usable || !rxFresh || st.wearMonitorConfirmedAt < st.handshakeAt
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -537,6 +542,8 @@ fun HomeScreen(
             QuickToggleTile(
                 title = "游戏低延迟",
                 state = st.lowLatency,
+                stale = lowLatStale,
+                linkAlive = st.linkAlive,
                 pending = "lowlat" in ui.pendingKeys,
                 onClick = {
                     if (st.lowLatency == 0 || st.lowLatency == 1) {
@@ -551,6 +558,8 @@ fun HomeScreen(
             QuickToggleTile(
                 title = "入耳检测",
                 state = st.wearMonitor,
+                stale = wearStale,
+                linkAlive = st.linkAlive,
                 pending = "wear" in ui.pendingKeys,
                 onClick = {
                     if (st.wearMonitor == 0 || st.wearMonitor == 1) {
@@ -709,13 +718,18 @@ private fun AncModeTile(
 private fun QuickToggleTile(
     title: String,
     state: Int,
+    stale: Boolean,
+    linkAlive: Boolean,
     pending: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val on = state == 1
+    val on = state == 1 && !stale
     val statusText = when {
         pending -> "设置中…"
+        !linkAlive -> if (state == 1) "陈旧 · 已开启" else if (state == 0) "陈旧 · 已关闭" else "链路无响应"
+        stale && state == 1 -> "待同步 · 已开启"
+        stale && state == 0 -> "待同步 · 已关闭"
         state == 1 -> "已开启"
         state == 0 -> "已关闭"
         else -> "点按读取"
@@ -740,7 +754,11 @@ private fun QuickToggleTile(
             Text(
                 text = statusText,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                color = when {
+                    !linkAlive -> MaterialTheme.colorScheme.error
+                    on -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
             )
         }
     }

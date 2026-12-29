@@ -20,6 +20,8 @@ import java.util.Locale
 
 /**
  * 自适应桌面小部件（2x1 / 4x1 / 2x2 / 4x2，API 31+ 4 组规范尺寸映射 + 莫奈动态色）。
+ * - 条目 6：小部件降噪切换不乐观伪造当前模式，走 GaiaClient.requestWidgetAncSwitch 等待 560 读回确认并展示切换中/失败提示；
+ * - 条目 8：结合 lastRxAt 新鲜度标注，防止后台长探活窗口内把陈旧缓存装成实时。
  */
 class TwsWidget : AppWidgetProvider() {
 
@@ -98,6 +100,7 @@ class TwsWidget : AppWidgetProvider() {
             val g = GaiaClient.peek()
             val p = ctx.getSharedPreferences("tws", Context.MODE_PRIVATE)
             val connected: Boolean
+            val rxFresh: Boolean
             val status: String
             val batL: Int
             val batR: Int
@@ -107,21 +110,25 @@ class TwsWidget : AppWidgetProvider() {
             val cached: Boolean
             val caseLive: Boolean
             val liveAnc: Boolean
+            val ancHint: String
 
             if (g != null) {
                 val st = g.st
                 connected = st.usable
+                rxFresh = st.isRxFresh()
                 status = st.statusText
                 batL = st.batL
                 batR = st.batR
                 batCase = st.batCase
                 noiseMode = st.noiseMode
                 ancLevel = st.ancLevel
-                cached = st.cachedBat || !connected
-                caseLive = st.batCaseLive && connected
+                cached = st.cachedBat || !connected || !rxFresh
+                caseLive = st.batCaseLive && connected && rxFresh
                 liveAnc = connected && st.ancConfirmedAt > 0L && st.ancConfirmedAt >= st.handshakeAt
+                ancHint = st.widgetAncHint
             } else {
                 connected = false
+                rxFresh = false
                 status = "未连接"
                 batL = p.getInt("cacheBatL", -1)
                 batR = p.getInt("cacheBatR", -1)
@@ -131,23 +138,32 @@ class TwsWidget : AppWidgetProvider() {
                 cached = true
                 caseLive = false
                 liveAnc = false
+                ancHint = ""
             }
 
             val ancKnown = noiseMode == 1 || noiseMode == 2 ||
                 (noiseMode == 0 && (ancLevel == 1 || ancLevel == 4))
-            val anc = when {
-                noiseMode == 0 && ancLevel == 1 -> "轻度降噪"
-                noiseMode == 0 && ancLevel == 4 -> "均衡降噪"
-                noiseMode == 1 -> "降噪关闭"
-                noiseMode == 2 -> "通透"
-                noiseMode == 0 -> "降噪未知档位"
-                else -> "降噪未知"
+            val anc = if (ancHint.isNotEmpty()) {
+                ancHint
+            } else {
+                when {
+                    noiseMode == 0 && ancLevel == 1 -> "轻度降噪"
+                    noiseMode == 0 && ancLevel == 4 -> "均衡降噪"
+                    noiseMode == 1 -> "降噪关闭"
+                    noiseMode == 2 -> "通透"
+                    noiseMode == 0 -> "降噪未知档位"
+                    else -> "降噪未知"
+                }
             }
-            val conn = if (connected) "已连接" else humanStatus(status)
+            val conn = when {
+                connected && rxFresh -> "已连接"
+                connected -> "已连接(待同步)"
+                else -> humanStatus(status)
+            }
             val hasCache = batL >= 0 || batR >= 0 || batCase >= 0 || ancKnown
             val suffix = if (cached && !connected && hasCache) "（上次）" else ""
             val fullStatus = "$conn · $anc$suffix"
-            val compactStatus = "$conn$suffix"
+            val compactStatus = if (ancHint.isNotEmpty()) "$conn · $ancHint" else "$conn$suffix"
             val casePct = pct(batCase)
             val lineBat = batteryLine(batL, batR, caseLive, batCase, casePct)
             val multiBat = "左 ${pct(batL)}\n右 ${pct(batR)}\n盒" +
@@ -283,31 +299,8 @@ class TwsWidget : AppWidgetProvider() {
         if (mode !in 0..2) return
         val g = GaiaClient.peek()
         if (g != null && g.usable()) {
-            val st = g.st
-            val level = if (st.ancLevel == 1 || st.ancLevel == 4) st.ancLevel else 4
-            val prevMode = st.noiseMode
-            val prevLevel = st.ancLevel
-            val prevConfirmedAt = st.ancConfirmedAt
-            val gen = g.gen()
-            if (g.send(304, mode, level, 0)) {
-                g.setOptimisticNoise(mode, level)
-                refreshNow(ctx)
-                val app = ctx.applicationContext
-                UI.postDelayed({
-                    if (g.gen() == gen && g.usable()) g.sendForce(560)
-                }, 900L)
-                UI.postDelayed({
-                    if (g.gen() == gen &&
-                        g.st.ancConfirmedAt == prevConfirmedAt &&
-                        g.st.noiseMode == mode && g.st.ancLevel == level
-                    ) {
-                        g.restoreNoise(prevMode, prevLevel)
-                        refreshNow(app)
-                    }
-                }, 3000L)
-            } else {
-                refreshNow(ctx)
-            }
+            // 条目 6：统一走读回确认流程，不乐观伪造当前模式，失败明确展示「切换失败」
+            g.requestWidgetAncSwitch(mode)
         } else {
             ctx.startActivity(
                 Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -27,7 +27,8 @@ data class GaiaResponse(
     val isResp: Boolean,
     val status: Int,
     val gen: Int,
-    val receivedAt: Long = System.currentTimeMillis()
+    val receivedAt: Long = System.currentTimeMillis(),
+    val subCmd: Int = -1
 )
 
 data class GaiaSendFailure(
@@ -80,8 +81,10 @@ data class GaiaState(
     val tripleL: Int = -1,
     val tripleR: Int = -1,
     val wearMonitor: Int = -1,
+    val wearMonitorConfirmedAt: Long = 0L,
     val autoPlay: Int = -1,
     val lowLatency: Int = -1,
+    val lowLatencyConfirmedAt: Long = 0L,
     val hearing: Int = -1,
     val hearingTone: Int = -1,
     val quickVoice: Int = -1,
@@ -104,10 +107,15 @@ data class GaiaState(
     val disconnectReason: String = "",
     val lastRxAt: Long = 0L,
     val lastProbeAt: Long = 0L,
-    val linkAlive: Boolean = false
+    val linkAlive: Boolean = false,
+    val widgetAncHint: String = ""
 ) {
-    /** 链路真正可用：已连接、握手通过且心跳判定链路仍存活（条目 8：不看 linkAlive 会装活 60 秒）。 */
+    /** 链路真正可用：已连接、握手通过且心跳判定链路仍存活（条目 8：不看 linkAlive 会装活）。 */
     val usable: Boolean get() = connected && handshakeOk && linkAlive
+
+    /** 近期是否确实收到过设备帧（防止后台 180s 探活窗口内把陈旧数据标为实时）。 */
+    fun isRxFresh(now: Long = System.currentTimeMillis(), maxAgeMs: Long = 65_000L): Boolean =
+        usable && lastRxAt > 0L && (now - lastRxAt) <= maxAgeMs
 
     val fwDisplayText: String
         get() = when {

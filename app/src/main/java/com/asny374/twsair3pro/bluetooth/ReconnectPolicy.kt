@@ -4,12 +4,15 @@ import java.util.ArrayDeque
 
 /**
  * 纯函数 / 可单测的重连预算与退避状态机（条目 1、3）。
- * - ACL 频繁通断与自动重连共享同一套次数上限、1小时频控与递增退避；
- * - 预算耗尽后直接停下，不再无限排期 RFCOMM 重连，等待用户手动操作或长冷却后显式恢复。
+ * - ACL 频繁通断、冷启动/回前台自动连接与断连排期共享同一套次数上限、1小时频控与递增退避；
+ * - 一次连接失败 + 快速 ACL 断开仅扣 1 次预算（不双重扣费），同时保留抖动退避；
+ * - 1 小时频控历史支持导出/恢复持久化，杀进程不绕过频控；
+ * - 预算耗尽后直接停下；长冷却期满后（前台或 ACL 唤醒）仅放行一次试探，不会永久锁死也不无限循环。
  */
 internal class ReconnectBudgetEngine(
     initialAttempt: Int = 0,
-    initialExhaustedAt: Long = 0L
+    initialExhaustedAt: Long = 0L,
+    initialHistory: List<Long> = emptyList()
 ) {
     companion object {
         const val MAX_ATTEMPTS = 5
@@ -36,13 +39,28 @@ internal class ReconnectBudgetEngine(
         private set
     var lastAclDisconnectAt: Long = 0L
         private set
+    private var flapDetected: Boolean = false
 
     private val history = ArrayDeque<Long>()
+
+    init {
+        initialHistory.sorted().forEach { ts ->
+            if (ts > 0L) history.addLast(ts)
+        }
+        while (history.size > MAX_PER_HOUR * 2) {
+            history.pollFirst()
+        }
+    }
 
     private fun pruneHistory(now: Long) {
         while (history.isNotEmpty() && now - history.peekFirst()!! > 3_600_000L) {
             history.pollFirst()
         }
+    }
+
+    fun exportHistory(now: Long): List<Long> {
+        pruneHistory(now)
+        return history.toList()
     }
 
     fun isRateLimitReached(now: Long): Boolean {
@@ -53,19 +71,16 @@ internal class ReconnectBudgetEngine(
     fun isBudgetExhausted(): Boolean = attempt >= MAX_ATTEMPTS
 
     /**
-     * ACL 断开事件也要计入抖动预算：若在短时间内反复断开（如盒盖松动或信号边缘），
-     * 消耗一次预算并记录断开时间戳，防止 ACL 抖动绕过退避机制。
+     * 记录 ACL 断开抖动信号（用于触发下一次 ACL 重连的递增退避），
+     * 不在原重连尝试之外重复扣减 attempt（杜绝单次抖动双重扣费导致 5 次预算变 3 次）。
      */
     fun onAclDisconnect(now: Long, wasConnectingOrShortLive: Boolean): Boolean {
         val rapidFlap = wasConnectingOrShortLive ||
             (lastAclDisconnectAt > 0L && now - lastAclDisconnectAt < FLAP_WINDOW_MS) ||
             (lastAttemptAt > 0L && now - lastAttemptAt < FLAP_WINDOW_MS)
         lastAclDisconnectAt = now
-        if (rapidFlap && attempt < MAX_ATTEMPTS) {
-            attempt++
-            if (attempt >= MAX_ATTEMPTS && exhaustedAt == 0L) {
-                exhaustedAt = now
-            }
+        if (rapidFlap) {
+            flapDetected = true
             return true
         }
         return false
@@ -73,16 +88,19 @@ internal class ReconnectBudgetEngine(
 
     /**
      * 申请一次 ACL 触发的自动重连：
-     * - 预算耗尽或 1 小时频控超限时直接 Stop，绝不无限循环排期；
+     * - 预算耗尽时若冷却期已满，仅放行 1 次试探（隔天耳机回来不会永久 Stop）；否则直接 Stop；
+     * - 1 小时频控超限时直接 Stop；
      * - 首次干净连接可立即发起（0ms），存在历史失败或 ACL 抖动时按 5s->15s->30s->60s->120s 递增退避。
      */
     fun requestAclConnect(now: Long, background: Boolean): Decision {
         if (attempt >= MAX_ATTEMPTS) {
-            if (exhaustedAt == 0L) exhaustedAt = now
-            return Decision.Stop(
-                reason = "ACL 重连预算耗尽（$attempt/$MAX_ATTEMPTS），停止自动重连",
-                uiStatus = "重连次数用完，请点连接重试"
-            )
+            if (!tryReleaseOneAfterCooldown(now)) {
+                if (exhaustedAt == 0L) exhaustedAt = now
+                return Decision.Stop(
+                    reason = "ACL 重连预算耗尽（$attempt/$MAX_ATTEMPTS），停止自动重连",
+                    uiStatus = "重连次数用完，请点连接重试"
+                )
+            }
         }
         if (isRateLimitReached(now)) {
             if (exhaustedAt == 0L) exhaustedAt = now
@@ -91,16 +109,45 @@ internal class ReconnectBudgetEngine(
                 uiStatus = "重连太频繁，已暂停自动重连"
             )
         }
-        val hadRecentFlap = attempt > 0 ||
+        val hadRecentFlap = flapDetected || attempt > 0 ||
             (lastAclDisconnectAt > 0L && now - lastAclDisconnectAt < FLAP_WINDOW_MS) ||
             (lastAttemptAt > 0L && now - lastAttemptAt < FLAP_WINDOW_MS)
         attempt++
         if (attempt >= MAX_ATTEMPTS) exhaustedAt = now
         history.addLast(now)
         lastAttemptAt = now
+        flapDetected = false
         val baseDelay = if (!hadRecentFlap && attempt == 1) 0L else BACKOFF_MS[(attempt - 1).coerceIn(0, BACKOFF_MS.lastIndex)]
         val delayMs = if (background && baseDelay > 0L) maxOf(baseDelay, BG_MIN_DELAY_MS) else baseDelay
         return Decision.Proceed(attempt = attempt, delayMs = delayMs)
+    }
+
+    /**
+     * 申请一次非手动自动连接（冷启动 / onResume / 进程恢复）：
+     * 与 ACL/定时重连共享同一套预算与小时频控，杜绝 autoConnectLast 绕过预算。
+     */
+    fun requestAutoConnect(now: Long, allowCooldownRelease: Boolean): Decision {
+        if (attempt >= MAX_ATTEMPTS) {
+            if (!allowCooldownRelease || !tryReleaseOneAfterCooldown(now)) {
+                if (exhaustedAt == 0L) exhaustedAt = now
+                return Decision.Stop(
+                    reason = "自动连接预算已耗尽（$attempt/$MAX_ATTEMPTS），需点连接重试",
+                    uiStatus = "重连次数用完，请点连接重试"
+                )
+            }
+        }
+        if (isRateLimitReached(now)) {
+            if (exhaustedAt == 0L) exhaustedAt = now
+            return Decision.Stop(
+                reason = "1小时重连次数达上限（$MAX_PER_HOUR 次），暂停自动连接",
+                uiStatus = "重连太频繁，已暂停自动重连"
+            )
+        }
+        attempt++
+        if (attempt >= MAX_ATTEMPTS) exhaustedAt = now
+        history.addLast(now)
+        lastAttemptAt = now
+        return Decision.Proceed(attempt = attempt, delayMs = 0L)
     }
 
     /**
@@ -130,7 +177,7 @@ internal class ReconnectBudgetEngine(
         return Decision.Proceed(attempt = attempt, delayMs = delayMs)
     }
 
-    /** 回到前台且超过长冷却期时，仅放行一次试探（不会无限重置）。 */
+    /** 冷却期满时仅放行一次试探（不会无限重置）。 */
     fun tryReleaseOneAfterCooldown(now: Long): Boolean {
         if (attempt < MAX_ATTEMPTS) return true
         if (exhaustedAt > 0L && now - exhaustedAt < COOLDOWN_MS) return false
@@ -146,6 +193,7 @@ internal class ReconnectBudgetEngine(
         exhaustedAt = 0L
         lastBudgetResetAt = now
         lastAclDisconnectAt = 0L
+        flapDetected = false
         return true
     }
 }
@@ -153,7 +201,7 @@ internal class ReconnectBudgetEngine(
 /**
  * 纯函数 / 可单测的心跳退避策略（条目 2）。
  * - 杜绝 5 秒高频唤醒；
- * - 探活失败逐次拉长退避间隔（前台 30s -> 60s -> 120s，后台 60s -> 120s -> 240s），连续失败 3 次判死。
+ * - 探活失败（含发送失败）逐次拉长退避间隔（前台 30s -> 60s -> 120s，后台 60s -> 120s -> 240s），连续失败 3 次判死。
  */
 internal class HeartbeatBackoffPolicy {
     companion object {
@@ -181,6 +229,25 @@ internal class HeartbeatBackoffPolicy {
         consecutiveProbeFails = 0
         probeSentAt = 0L
         nextAllowedProbeAt = 0L
+    }
+
+    /** 发送探活帧本身失败（如队列满/套接字失效）时，立即按一次探活失败处理。 */
+    fun onProbeSendFailed(now: Long, background: Boolean): Action {
+        consecutiveProbeFails++
+        probeSentAt = 0L
+        if (consecutiveProbeFails >= MAX_PROBE_FAILS) {
+            return Action.DeclareDead("心跳探活发送连续 $consecutiveProbeFails 次失败")
+        }
+        val backoff = currentBackoffMs(background, consecutiveProbeFails - 1)
+        nextAllowedProbeAt = now + backoff
+        return Action.MarkUnresponsive(consecutiveProbeFails, backoff)
+    }
+
+    /** 回到前台时允许尽快探活一次，避免沿用后台 180s 退避装活。 */
+    fun requestImmediateProbe() {
+        if (probeSentAt == 0L) {
+            nextAllowedProbeAt = 0L
+        }
     }
 
     fun checkIntervalMs(background: Boolean): Long =

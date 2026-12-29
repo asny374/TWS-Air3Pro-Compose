@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
     private val permVersion = mutableIntStateOf(0)
     private val resumeTick = mutableIntStateOf(0)
     private val btEnabledState = mutableStateOf(false)
+    private var pendingNotifGrantedAction: (() -> Unit)? = null
 
     private val btStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -103,8 +104,13 @@ class MainActivity : ComponentActivity() {
         }
         permVersion.intValue++
         val btDenied = result[Manifest.permission.BLUETOOTH_CONNECT] == false
-        val notifDenied = Build.VERSION.SDK_INT >= 33 &&
-            result[Manifest.permission.POST_NOTIFICATIONS] == false
+        val notifResult = if (Build.VERSION.SDK_INT >= 33) result[Manifest.permission.POST_NOTIFICATIONS] else null
+        val notifDenied = notifResult == false
+        val notifAction = pendingNotifGrantedAction
+        pendingNotifGrantedAction = null
+        if (notifResult == true) {
+            notifAction?.invoke()
+        }
         when {
             btDenied -> vm.showFeedback(
                 if (permPermanentlyDenied(Manifest.permission.BLUETOOTH_CONNECT)) {
@@ -115,11 +121,12 @@ class MainActivity : ComponentActivity() {
                 toastToo = true
             )
             notifDenied -> vm.showFeedback(
-                "通知权限没开，保活通知不会显示；可在设置页「连接保持」里再开",
+                "通知权限没开，保活未启用；允许通知后可再开「前台服务保连接」",
                 toastToo = true
             )
         }
         if (!btDenied && hasBtPerm()) {
+            getSharedPreferences("tws", MODE_PRIVATE).edit().putBoolean("hadBtPerm", true).apply()
             vm.autoConnectLast(hasBtPerm = true)
         }
     }
@@ -171,7 +178,7 @@ class MainActivity : ComponentActivity() {
                     hasNotifPerm = notifOk,
                     notifPermanentlyDenied = notifPermDenied,
                     onRequestBtPerm = { requestBtPermIfNeeded() },
-                    onRequestNotifPerm = { requestNotifPermIfNeeded() },
+                    onRequestNotifPerm = { onGranted -> requestNotifPermIfNeeded(onGranted) },
                     onOpenAppSettings = { openAppSettings() },
                     onEnableBluetooth = { promptEnableBluetooth() },
                     onOpenBtSettings = { openBluetoothSettings() }
@@ -182,13 +189,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // 权限已授予时清掉 asked_ 标记，防止日后用户在系统设置撤销后立刻误判为永久拒绝（条目 12）
+        // 权限已授予时清掉 asked_ 标记并记录 hadBtPerm，防止首次未答误报撤销或撤销后立刻误判永久拒绝（条目 12）
         val p = getSharedPreferences("tws", MODE_PRIVATE)
         val ed = p.edit()
         var dirty = false
-        if (hasBtPerm() && p.getBoolean("asked_${Manifest.permission.BLUETOOTH_CONNECT}", false)) {
-            ed.remove("asked_${Manifest.permission.BLUETOOTH_CONNECT}")
-            dirty = true
+        val btNow = hasBtPerm()
+        if (btNow) {
+            if (!p.getBoolean("hadBtPerm", false)) {
+                ed.putBoolean("hadBtPerm", true)
+                dirty = true
+            }
+            if (p.getBoolean("asked_${Manifest.permission.BLUETOOTH_CONNECT}", false)) {
+                ed.remove("asked_${Manifest.permission.BLUETOOTH_CONNECT}")
+                dirty = true
+            }
         }
         if (Build.VERSION.SDK_INT >= 33 && hasNotifPerm() &&
             p.getBoolean("asked_${Manifest.permission.POST_NOTIFICATIONS}", false)
@@ -202,14 +216,16 @@ class MainActivity : ComponentActivity() {
         resumeTick.intValue++
         val enabledNow = vm.adapter()?.isEnabled == true
         btEnabledState.value = enabledNow
-        if (!hasBtPerm()) {
-            // 撤销竞态：后台被系统撤销蓝牙权限时立即断开并停前台服务
-            vm.gaia.onPermissionRevoked()
-            return
-        }
         vm.onForegroundChanged(true)
-        if (enabledNow) {
-            vm.autoConnectLast(hasBtPerm = true)
+        if (!btNow) {
+            val wasGranted = p.getBoolean("hadBtPerm", false)
+            val st = vm.gaia.st
+            // 仅当之前确实授予过或当前存在活跃连接/重连时才按“权限被撤销”收敛，避免首次授权未答误报
+            if (wasGranted || st.connected || st.connecting || st.reconnecting) {
+                p.edit().putBoolean("hadBtPerm", false).apply()
+                vm.gaia.onPermissionRevoked()
+            }
+            return
         }
     }
 
@@ -249,10 +265,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestNotifPermIfNeeded() {
-        if (Build.VERSION.SDK_INT >= 33 && !hasNotifPerm() &&
+    private fun requestNotifPermIfNeeded(onGranted: (() -> Unit)? = null) {
+        if (hasNotifPerm()) {
+            onGranted?.invoke()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
             !permPermanentlyDenied(Manifest.permission.POST_NOTIFICATIONS)
         ) {
+            pendingNotifGrantedAction = onGranted
             permLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
         }
     }
@@ -273,8 +294,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun promptEnableBluetooth() {
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            openBluetoothSettings()
+            return
+        }
         try {
             startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+        } catch (_: SecurityException) {
+            openBluetoothSettings()
         } catch (_: Exception) {
             openBluetoothSettings()
         }
@@ -302,7 +329,7 @@ private fun TwsMainScaffold(
     hasNotifPerm: Boolean,
     notifPermanentlyDenied: Boolean,
     onRequestBtPerm: () -> Unit,
-    onRequestNotifPerm: () -> Unit,
+    onRequestNotifPerm: ((() -> Unit)?) -> Unit,
     onOpenAppSettings: () -> Unit,
     onEnableBluetooth: () -> Unit,
     onOpenBtSettings: () -> Unit
@@ -484,7 +511,7 @@ private fun TwsMainScaffold(
                         ui = ui,
                         hasNotifPerm = hasNotifPerm,
                         notifPermanentlyDenied = notifPermanentlyDenied,
-                        onRequestPerms = onRequestNotifPerm,
+                        onRequestNotifPerm = onRequestNotifPerm,
                         onOpenAppSettings = onOpenAppSettings
                     )
                     else -> LogScreen(vm = vm, ui = ui)

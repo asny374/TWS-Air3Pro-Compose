@@ -15,12 +15,15 @@ import com.asny374.twsair3pro.bluetooth.GaiaClient
 import com.asny374.twsair3pro.bluetooth.GaiaResponse
 import com.asny374.twsair3pro.bluetooth.GaiaSendFailure
 import com.asny374.twsair3pro.bluetooth.GaiaState
+import com.asny374.twsair3pro.bluetooth.OpIdentityRegistry
+import com.asny374.twsair3pro.bluetooth.RefreshTracker
 import com.asny374.twsair3pro.data.PrivacyMask
 import com.asny374.twsair3pro.data.RefreshCfg
 import com.asny374.twsair3pro.data.UsageTracker
 import com.asny374.twsair3pro.widget.TwsWidget
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -93,15 +96,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val checker: (() -> Boolean)?,
         val rollback: (() -> Unit)?,
         val gen: Int,
+        val timeoutMs: Long = 2500L,
         val startedAt: Long = System.currentTimeMillis(),
         val ackFailureOnly: Boolean = true,
         val onSuccess: (() -> Unit)? = null,
+        val refreshTracker: RefreshTracker? = null,
+        var opId: Long = 0L,
         var ackReceived: Boolean = false,
         var readbackReceived: Boolean = false,
         var timeoutJob: Job? = null
     )
 
-    private val pendingOps = mutableMapOf<String, PendingOp>()
+    private val opRegistry = OpIdentityRegistry<PendingOp>()
     private var prevConnected = gaia.st.usable
     private var lastFgsBucket = 0 // 0=停 1=连接中 2=已连接 3=等待重连
     private var lastStatsSig = ""
@@ -137,21 +143,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun onGaiaSendFailure(fail: GaiaSendFailure) {
-        if (pendingOps.isEmpty()) return
-        for ((key, op) in pendingOps.entries.toList()) {
+        val entries = opRegistry.entries()
+        if (entries.isEmpty()) return
+        for ((_, _, op) in entries) {
             if (op.gen != fail.gen) continue
+            if (fail.at < op.startedAt) continue
+            if (op.refreshTracker != null) {
+                if (fail.cmd in op.confirmCmds) {
+                    op.refreshTracker.markWriteFailed(fail.cmd)
+                }
+                continue
+            }
             val matches = op.ackCmd == fail.cmd ||
                 fail.cmd in op.confirmCmds ||
                 (fail.cmd == 305 && (op.ackCmd == 3055 || op.ackCmd == 3056))
             if (matches) {
-                failOp(key, "${op.label}失败：${fail.reason}")
+                failOp(op, "${op.label}失败：${fail.reason}")
             }
         }
     }
 
     private fun onGaiaStateChanged(st: GaiaState) {
         if (!st.usable) {
-            if (pendingOps.isNotEmpty()) failAllPending()
+            if (opRegistry.keys().isNotEmpty()) failAllPending()
             if (_uiState.value.findTarget != -1) {
                 findAutoStopJob?.cancel()
                 findStopJobs.forEach { it.cancel() }
@@ -222,11 +236,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun onGaiaResponse(resp: GaiaResponse) {
-        if (pendingOps.isEmpty()) return
-        for ((key, op) in pendingOps.entries.toList()) {
+        val entries = opRegistry.entries()
+        if (entries.isEmpty()) return
+        for ((_, _, op) in entries) {
             if (op.gen != gaia.gen()) continue
             // 丢弃发命令前就已到达的旧回包，防假确认
             if (resp.receivedAt < op.startedAt) continue
+
+            // 刷新操作：必须严格等待所有 requiredTokens 的真实响应（isResp == true && status == 0），拒绝自发通知冒充
+            val tracker = op.refreshTracker
+            if (tracker != null) {
+                if (tracker.onResponse(resp.cmd, resp.subCmd, resp.isResp, resp.status, resp.receivedAt)) {
+                    succeedOp(op)
+                }
+                continue
+            }
 
             // 修复：cmd 305 若返回 1 字节短失败包（无子类型），同时匹配 long / triple
             val isShort305Fail = resp.isResp && resp.cmd == 305 && resp.status != 0 &&
@@ -234,15 +258,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             if ((resp.isResp && resp.cmd == op.ackCmd) || isShort305Fail) {
                 if (resp.status != 0) {
-                    removePending(key)
-                    op.rollback?.invoke()
                     val detail = if (gaia.devMode()) "（状态字 ${resp.status}）" else ""
-                    showFeedback("${op.label}失败：耳机拒绝了，没生效，再试一次$detail", toastToo = true)
+                    failOp(op, "${op.label}失败：耳机拒绝了，没生效，再试一次$detail")
                     continue
                 }
                 op.ackReceived = true
                 if (!op.ackFailureOnly) {
-                    succeedOp(key, op)
+                    succeedOp(op)
                     continue
                 }
             }
@@ -250,7 +272,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (op.checker != null && resp.cmd in op.confirmCmds) {
                 op.readbackReceived = true
                 if (op.checker.invoke()) {
-                    succeedOp(key, op)
+                    succeedOp(op)
                 }
             }
         }
@@ -328,18 +350,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun autoConnectLast(hasBtPerm: Boolean) {
-        if (gaia.st.connected || gaia.st.connecting || gaia.st.reconnecting ||
-            gaia.isManualDisconnect() || gaia.lastMac().isEmpty() || !hasBtPerm
-        ) return
-        val ad = adapter() ?: return
-        if (!ad.isEnabled) return
-        try {
-            val d = ad.getRemoteDevice(gaia.lastMac())
-            if (d.bondState == BluetoothDevice.BOND_BONDED) {
-                connectDevice(d, byUser = false)
-            }
-        } catch (_: Exception) {
-        }
+        if (!hasBtPerm) return
+        // 条目 1：统一走 GaiaClient.requestAutoConnect，严格受重连预算与 1 小时频控约束，杜绝绕过预算
+        gaia.requestAutoConnect("启动自动连接", allowCooldownRelease = true)
     }
 
     fun adapter(): BluetoothAdapter? =
@@ -391,33 +404,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         userConnectPending = false
         val ringing = st.usable && (_uiState.value.findTarget in listOf(2, 4) || st.findState in listOf(1, 2, 4))
-        val doDisc: (String) -> Unit = { prefix ->
-            gaia.disconnectManual()
-            lastFgsBucket = 0
-            val confirmed = !gaia.st.connected && !gaia.st.connecting && !gaia.st.reconnecting
-            if (confirmed) {
-                showFeedback("${prefix}已断开", toastToo = true)
-            } else {
-                showFeedback("断开未确认完成，请重试", toastToo = true)
-            }
-        }
-        if (ringing) {
-            showFeedback("正在停止响铃并断开…", toastToo = false)
-            val gen = gaia.gen()
-            pendingDisconnectJob = viewModelScope.launch {
-                val r1 = gaia.sendAwaitWrite(288, 3)
-                delay(250L)
-                if (gaia.gen() == gen && gaia.usable()) gaia.sendAwaitWrite(288, 5)
-                delay(250L)
-                if (gaia.gen() == gen && gaia.usable()) gaia.sendAwaitWrite(288, 0)
-                delay(300L)
-                if (gaia.gen() == gen) {
-                    val prefix = if (r1.isSuccess) "" else "停止响铃发送失败，"
-                    doDisc(prefix)
+        pendingDisconnectJob = viewModelScope.launch {
+            var prefix = ""
+            if (ringing) {
+                showFeedback("正在停止响铃并断开…", toastToo = false)
+                val gen = gaia.gen()
+                // 条目 5：硬限时包裹停铃步骤，哪怕 writer 阻塞超时也必然继续执行断开，绝不永挂
+                val r1 = withTimeoutOrNull(2500L) {
+                    val res = gaia.sendAwaitWrite(288, 3)
+                    delay(250L)
+                    if (gaia.gen() == gen && gaia.usable()) gaia.sendAwaitWrite(288, 5)
+                    delay(250L)
+                    if (gaia.gen() == gen && gaia.usable()) gaia.sendAwaitWrite(288, 0)
+                    delay(250L)
+                    res
+                }
+                if (r1 == null || r1.isFailure) {
+                    prefix = "停止响铃发送失败，"
                 }
             }
-        } else {
-            doDisc("")
+            // 条目 7：真正等待底层套接字关闭与读线程退出，不做同步置态后自查的假确认
+            val discRes = gaia.disconnectManualAwait(1500L)
+            lastFgsBucket = 0
+            if (discRes.isSuccess) {
+                showFeedback("${prefix}已断开", toastToo = true)
+            } else {
+                showFeedback("${prefix}断开未完全确认，请重试", toastToo = true)
+            }
         }
     }
 
@@ -459,79 +472,101 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun runRefreshOp(
         key: String,
         label: String,
-        confirmCmds: IntArray,
-        sendBlock: suspend () -> Boolean
+        items: List<Pair<Int, suspend () -> Result<Unit>>>
     ) {
-        if (!beginOp(
-                key = key,
-                doingText = "正在刷新$label…",
-                successText = "${label}已刷新",
-                ackCmd = -1,
-                confirmCmds = confirmCmds,
-                checker = { true },
-                rollback = null,
-                timeoutMs = 3000L,
-                ackFailureOnly = true
-            )
-        ) return
+        if (items.isEmpty()) return
+        val required = items.map { it.first }.toSet()
+        val confirmCmds = items.map { if (it.first == 5615 || it.first == 5616) 561 else it.first }.distinct().toIntArray()
+        val tracker = RefreshTracker(requiredTokens = required, startedAt = System.currentTimeMillis())
+        val op = beginOp(
+            key = key,
+            doingText = "正在刷新$label…",
+            successText = "${label}已刷新",
+            ackCmd = -1,
+            confirmCmds = confirmCmds,
+            checker = null,
+            rollback = null,
+            timeoutMs = 3500L,
+            ackFailureOnly = true,
+            refreshTracker = tracker
+        ) ?: return
         viewModelScope.launch {
-            val ok = sendBlock()
-            if (!ok) {
-                failOp(key, "刷新${label}失败：发送未写出或未连接")
+            var anySent = false
+            for ((token, sendFn) in items) {
+                val res = sendFn()
+                if (res.isSuccess) {
+                    anySent = true
+                } else {
+                    tracker.markWriteFailed(token)
+                }
             }
+            if (!anySent) {
+                failOp(op, "刷新${label}失败：全部查询均未写出或未连接")
+                return@launch
+            }
+            // 所有写操作完成后才起算读回超时（条目 6），避免队列拥堵误杀
+            armOpTimeout(op)
         }
     }
 
     fun refreshBattery() {
-        runRefreshOp("ref_bat", "电量", intArrayOf(519)) {
-            val r1 = gaia.sendForceAwaitWrite(519)
-            val r2 = gaia.sendForceAwaitWrite(525)
-            r1.isSuccess || r2.isSuccess
-        }
+        runRefreshOp(
+            key = "ref_bat",
+            label = "电量",
+            items = listOf(
+                519 to { gaia.sendForceAwaitWrite(519) },
+                525 to { gaia.sendForceAwaitWrite(525) }
+            )
+        )
     }
 
     fun refreshNoise() {
-        runRefreshOp("ref_anc", "降噪状态", intArrayOf(560)) {
-            gaia.sendForceAwaitWrite(560).isSuccess
-        }
+        runRefreshOp(
+            key = "ref_anc",
+            label = "降噪状态",
+            items = listOf(560 to { gaia.sendForceAwaitWrite(560) })
+        )
     }
 
     fun refreshGestures() {
-        runRefreshOp("ref_gest", "手势配置", intArrayOf(514, 561)) {
-            val r1 = gaia.sendForceAwaitWrite(514)
-            val r2 = gaia.sendAwaitWrite(561, 5)
-            val r3 = gaia.sendAwaitWrite(561, 6)
-            r1.isSuccess || r2.isSuccess || r3.isSuccess
-        }
+        runRefreshOp(
+            key = "ref_gest",
+            label = "手势配置",
+            items = listOf(
+                514 to { gaia.sendForceAwaitWrite(514) },
+                5615 to { gaia.sendForceAwaitWrite(561, 5) },
+                5616 to { gaia.sendForceAwaitWrite(561, 6) }
+            )
+        )
     }
 
     fun refreshFeatures() {
-        runRefreshOp("ref_feat", "功能状态", intArrayOf(515, 523, 593, 594, 544)) {
-            var ok = gaia.sendForceAwaitWrite(515).isSuccess
-            ok = gaia.sendForceAwaitWrite(523).isSuccess || ok
-            ok = gaia.sendForceAwaitWrite(593).isSuccess || ok
-            ok = gaia.sendForceAwaitWrite(594).isSuccess || ok
-            if (gaia.devMode()) {
-                ok = gaia.sendForceAwaitWrite(595).isSuccess || ok
-                ok = gaia.sendForceAwaitWrite(516).isSuccess || ok
-                ok = gaia.sendForceAwaitWrite(517).isSuccess || ok
-            }
-            ok = gaia.sendForceAwaitWrite(544).isSuccess || ok
-            ok
+        val items = mutableListOf<Pair<Int, suspend () -> Result<Unit>>>(
+            515 to { gaia.sendForceAwaitWrite(515) },
+            523 to { gaia.sendForceAwaitWrite(523) },
+            593 to { gaia.sendForceAwaitWrite(593) },
+            594 to { gaia.sendForceAwaitWrite(594) },
+            544 to { gaia.sendForceAwaitWrite(544) }
+        )
+        if (gaia.devMode()) {
+            items += 595 to { gaia.sendForceAwaitWrite(595) }
+            items += 516 to { gaia.sendForceAwaitWrite(516) }
+            items += 517 to { gaia.sendForceAwaitWrite(517) }
         }
+        runRefreshOp("ref_feat", "功能状态", items)
     }
 
     fun refreshHardwareInfo() {
-        runRefreshOp("ref_hw", "硬件信息", intArrayOf(521, 630, 539, 533, 541)) {
-            var ok = gaia.sendForceAwaitWrite(521).isSuccess
-            if (gaia.devMode()) {
-                ok = gaia.sendForceAwaitWrite(630).isSuccess || ok
-                ok = gaia.sendForceAwaitWrite(539).isSuccess || ok
-                ok = gaia.sendForceAwaitWrite(533).isSuccess || ok
-                ok = gaia.sendForceAwaitWrite(541).isSuccess || ok
-            }
-            ok
+        val items = mutableListOf<Pair<Int, suspend () -> Result<Unit>>>(
+            521 to { gaia.sendForceAwaitWrite(521) }
+        )
+        if (gaia.devMode()) {
+            items += 630 to { gaia.sendForceAwaitWrite(630) }
+            items += 539 to { gaia.sendForceAwaitWrite(539) }
+            items += 533 to { gaia.sendForceAwaitWrite(533) }
+            items += 541 to { gaia.sendForceAwaitWrite(541) }
         }
+        runRefreshOp("ref_hw", "硬件信息", items)
     }
 
     fun setNoise(mode: Int, level: Int) {
@@ -547,7 +582,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showFeedback("未连接或链路无响应，切换降噪失败", toastToo = true)
             return
         }
-        val isPending = pendingOps.containsKey("noise")
+        val isPending = opRegistry.contains("noise")
         val confirmedThisConn = st.ancConfirmedAt > 0L && st.ancConfirmedAt >= st.handshakeAt
         if (confirmedThisConn && st.noiseMode == mode && mode != 0 && !isPending) {
             showFeedback("已是「$name」（本轮已确认）", toastToo = true)
@@ -560,36 +595,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val prevMode = st.noiseMode
         val prevLevel = st.ancLevel
         val prevConfirmedAt = st.ancConfirmedAt
-        if (!beginOp(
-                key = "noise",
-                doingText = "正在切换降噪…",
-                successText = "已切换到「$name」",
-                ackCmd = 304,
-                confirmCmds = intArrayOf(560),
-                checker = {
-                    val cur = gaia.st
-                    cur.ancConfirmedAt > prevConfirmedAt &&
-                        cur.noiseMode == mode &&
-                        (mode != 0 || cur.ancLevel == safeLevel)
-                },
-                rollback = {
-                    gaia.restoreNoise(prevMode, prevLevel)
-                    if (gaia.usable()) gaia.sendForce(560)
-                },
-                ackFailureOnly = true
-            )
-        ) return
+        val op = beginOp(
+            key = "noise",
+            doingText = "正在切换降噪…",
+            successText = "已切换到「$name」",
+            ackCmd = 304,
+            confirmCmds = intArrayOf(560),
+            checker = {
+                val cur = gaia.st
+                cur.ancConfirmedAt > prevConfirmedAt &&
+                    cur.noiseMode == mode &&
+                    (mode != 0 || cur.ancLevel == safeLevel)
+            },
+            rollback = {
+                gaia.restoreNoise(prevMode, prevLevel)
+                if (gaia.usable()) gaia.sendForce(560)
+            },
+            ackFailureOnly = true
+        ) ?: return
 
         val gen = gaia.gen()
         viewModelScope.launch {
             val res = gaia.sendAwaitWrite(304, mode, safeLevel, 0)
             if (res.isFailure) {
-                failOp("noise", "切换降噪失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
+                failOp(op, "切换降噪失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
                 return@launch
             }
+            // 写出完成后再起算读回超时（条目 6）
+            armOpTimeout(op)
             gaia.setOptimisticNoise(mode, safeLevel)
             delay(900L)
-            if (gaia.gen() == gen && gaia.usable() && pendingOps.containsKey("noise")) {
+            if (gaia.gen() == gen && gaia.usable() && isOpActive(op)) {
                 gaia.sendForce(560)
             }
         }
@@ -602,9 +638,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showFeedback("未连接或链路无响应，查找操作失败", toastToo = true)
             return
         }
-        if (code == 0 && pendingOps.containsKey("find")) {
+        if (code == 0 && opRegistry.contains("find")) {
             removePending("find")
-        } else if (pendingOps.containsKey("find") ||
+        } else if (opRegistry.contains("find") ||
             (_uiState.value.findTarget == code && now - lastFindClickAt < 1200L)
         ) {
             showFeedback("查找操作进行中…", toastToo = false)
@@ -619,44 +655,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             4 -> "右耳响铃"
             else -> "停止响铃"
         }
-        if (!beginOp(
-                key = "find",
-                doingText = "正在$name…",
-                successText = if (start) "${name}已开启（30秒自动停止）" else "已确认停止响铃",
-                ackCmd = if (start) 288 else -1,
-                confirmCmds = intArrayOf(544),
-                checker = {
-                    if (start) gaia.st.findState == code
-                    else gaia.st.findState == 0 && System.currentTimeMillis() - lastFindClickAt >= 650L
-                },
-                rollback = {
-                    _uiState.update { it.copy(findTarget = -1) }
-                    if (gaia.usable()) gaia.sendForce(544)
-                },
-                ackFailureOnly = true,
-                onSuccess = {
-                    if (start) {
-                        _uiState.update { it.copy(findTarget = code) }
-                        findAutoStopJob?.cancel()
-                        findStartedAt = System.currentTimeMillis()
-                        findAutoStopJob = viewModelScope.launch {
-                            delay(30_000L)
-                            val curFt = _uiState.value.findTarget
-                            if ((curFt == 2 || curFt == 4) && gaia.usable()) {
-                                gaia.log("查找响铃30秒到，自动发停止")
-                                lastFindClickAt = 0L
-                                setFind(0)
-                            }
+        val op = beginOp(
+            key = "find",
+            doingText = "正在$name…",
+            successText = if (start) "${name}已开启（30秒自动停止）" else "已确认停止响铃",
+            ackCmd = if (start) 288 else -1,
+            confirmCmds = intArrayOf(544),
+            checker = {
+                if (start) gaia.st.findState == code
+                else gaia.st.findState == 0 && System.currentTimeMillis() - lastFindClickAt >= 650L
+            },
+            rollback = {
+                _uiState.update { it.copy(findTarget = -1) }
+                if (gaia.usable()) gaia.sendForce(544)
+            },
+            ackFailureOnly = true,
+            onSuccess = {
+                if (start) {
+                    _uiState.update { it.copy(findTarget = code) }
+                    findAutoStopJob?.cancel()
+                    findStartedAt = System.currentTimeMillis()
+                    findAutoStopJob = viewModelScope.launch {
+                        delay(30_000L)
+                        val curFt = _uiState.value.findTarget
+                        if ((curFt == 2 || curFt == 4) && gaia.usable()) {
+                            gaia.log("查找响铃30秒到，自动发停止")
+                            lastFindClickAt = 0L
+                            setFind(0)
                         }
-                    } else {
-                        findAutoStopJob?.cancel()
-                        findAutoStopJob = null
-                        findStartedAt = 0L
-                        _uiState.update { it.copy(findTarget = -1) }
                     }
+                } else {
+                    findAutoStopJob?.cancel()
+                    findAutoStopJob = null
+                    findStartedAt = 0L
+                    _uiState.update { it.copy(findTarget = -1) }
                 }
-            )
-        ) return
+            }
+        ) ?: return
 
         val gen = gaia.gen()
         viewModelScope.launch {
@@ -664,14 +699,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val res = gaia.sendAwaitWrite(288, code)
                 if (res.isFailure) {
                     _uiState.update { it.copy(findTarget = -1) }
-                    failOp("find", "${name}失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
+                    failOp(op, "${name}失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
                     return@launch
                 }
             } else {
                 val r1 = gaia.sendAwaitWrite(288, 3)
                 if (r1.isFailure) {
                     _uiState.update { it.copy(findTarget = -1) }
-                    failOp("find", "停止响铃失败：${r1.exceptionOrNull()?.message ?: "首帧未写出"}")
+                    failOp(op, "停止响铃失败：${r1.exceptionOrNull()?.message ?: "首帧未写出"}")
                     return@launch
                 }
                 findStopJobs += viewModelScope.launch {
@@ -683,8 +718,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (gaia.gen() == gen && gaia.usable()) gaia.sendAwaitWrite(288, 0)
                 }
             }
+            armOpTimeout(op)
             delay(900L)
-            if (gaia.gen() == gen && gaia.usable() && pendingOps.containsKey("find")) {
+            if (gaia.gen() == gen && gaia.usable() && isOpActive(op)) {
                 gaia.sendForce(544)
             }
         }
@@ -713,26 +749,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun switchOp(key: String, label: String, setCmd: Int, getCmd: Int, v: Int, cur: () -> Int) {
-        if (!beginOp(
-                key = key,
-                doingText = "正在设置$label…",
-                successText = "$label${if (v == 1) "已开启" else "已关闭"}",
-                ackCmd = setCmd,
-                confirmCmds = intArrayOf(getCmd),
-                checker = { cur() == v },
-                rollback = { if (gaia.usable()) gaia.sendForce(getCmd) },
-                ackFailureOnly = true
-            )
-        ) return
+        val op = beginOp(
+            key = key,
+            doingText = "正在设置$label…",
+            successText = "$label${if (v == 1) "已开启" else "已关闭"}",
+            ackCmd = setCmd,
+            confirmCmds = intArrayOf(getCmd),
+            checker = { cur() == v },
+            rollback = { if (gaia.usable()) gaia.sendForce(getCmd) },
+            ackFailureOnly = true
+        ) ?: return
         val gen = gaia.gen()
         viewModelScope.launch {
             val res = gaia.sendAwaitWrite(setCmd, v)
             if (res.isFailure) {
-                failOp(key, "设置${label}失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
+                failOp(op, "设置${label}失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
                 return@launch
             }
+            armOpTimeout(op)
             delay(400L)
-            if (gaia.gen() == gen && gaia.usable() && pendingOps.containsKey(key)) {
+            if (gaia.gen() == gen && gaia.usable() && isOpActive(op)) {
                 gaia.sendForce(getCmd)
             }
         }
@@ -749,26 +785,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         rollbackQuery: () -> Unit,
         readbackCmd: Int = -1
     ) {
-        if (!beginOp(
-                key = key,
-                doingText = "正在设置$label…",
-                successText = successText,
-                ackCmd = ackCmd,
-                confirmCmds = confirmCmds,
-                checker = checker,
-                rollback = rollbackQuery,
-                ackFailureOnly = true
-            )
-        ) return
+        val op = beginOp(
+            key = key,
+            doingText = "正在设置$label…",
+            successText = successText,
+            ackCmd = ackCmd,
+            confirmCmds = confirmCmds,
+            checker = checker,
+            rollback = rollbackQuery,
+            ackFailureOnly = true
+        ) ?: return
         val gen = gaia.gen()
         viewModelScope.launch {
             if (!sendAction()) {
-                failOp(key, "设置${label}失败：未连接或发送未写出")
+                failOp(op, "设置${label}失败：未连接或发送未写出")
                 return@launch
             }
+            armOpTimeout(op)
             if (readbackCmd > 0) {
                 delay(400L)
-                if (gaia.gen() == gen && gaia.usable() && pendingOps.containsKey(key)) {
+                if (gaia.gen() == gen && gaia.usable() && isOpActive(op)) {
                     gaia.sendForce(readbackCmd)
                 }
             }
@@ -827,16 +863,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else gaia.sendAwaitWrite(305, type, other, code).isSuccess
                 }
                 if (ok) {
-                    viewModelScope.launch { delay(400L); if (gaia.usable()) gaia.send(561, type) }
+                    viewModelScope.launch { delay(400L); if (gaia.usable()) gaia.sendForceAwaitWrite(561, type) }
                 }
                 ok
             },
-            rollbackQuery = { if (gaia.usable()) gaia.send(561, type) }
+            rollbackQuery = { if (gaia.usable()) viewModelScope.launch { gaia.sendForceAwaitWrite(561, type) } }
         )
     }
 
     fun setDualSwitch(v: Int) {
-        if (pendingOps.containsKey("dualsw") || pendingOps.containsKey("dualdel")) {
+        if (opRegistry.contains("dualsw") || opRegistry.contains("dualdel")) {
             showFeedback("双连接操作进行中，等它完成再试", toastToo = true)
             return
         }
@@ -846,32 +882,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             gaia.sendForce(608)
             return
         }
-        if (!beginOp(
-                key = "dual",
-                doingText = "正在设置双连接…",
-                successText = "双连接${if (v == 1) "已开启" else "已关闭"}",
-                ackCmd = 332,
-                confirmCmds = intArrayOf(588),
-                checker = { gaia.st.dualSwitch == v },
-                rollback = { if (gaia.usable()) { gaia.sendForce(588); gaia.sendForce(585) } },
-                timeoutMs = 4000L,
-                ackFailureOnly = true
-            )
-        ) return
+        val op = beginOp(
+            key = "dual",
+            doingText = "正在设置双连接…",
+            successText = "双连接${if (v == 1) "已开启" else "已关闭"}",
+            ackCmd = 332,
+            confirmCmds = intArrayOf(588),
+            checker = { gaia.st.dualSwitch == v },
+            rollback = { if (gaia.usable()) { gaia.sendForce(588); gaia.sendForce(585) } },
+            timeoutMs = 4000L,
+            ackFailureOnly = true
+        ) ?: return
         val mac = GaiaClient.macBytes(st.localMac)
         if (mac == null) {
-            failOp("dual", "本机地址读错了，刷新双连后再试")
+            failOp(op, "本机地址读错了，刷新双连后再试")
             return
         }
         val p = ByteArrayOutputStream().apply { write(mac); write(v) }.toByteArray()
         viewModelScope.launch {
             val res = gaia.sendAwaitWrite(27, 332, p)
             if (res.isFailure) {
-                failOp("dual", "双连接设置失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
+                failOp(op, "双连接设置失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
                 return@launch
             }
+            armOpTimeout(op)
             delay(600L)
-            if (gaia.usable()) {
+            if (gaia.usable() && isOpActive(op)) {
                 gaia.sendForce(588)
                 gaia.sendForce(585)
             }
@@ -879,7 +915,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dualSwitchTo(target: DualDevice) {
-        if (pendingOps.containsKey("dual") || pendingOps.containsKey("dualdel")) {
+        if (opRegistry.contains("dual") || opRegistry.contains("dualdel")) {
             showFeedback("双连接操作进行中，等它完成再试", toastToo = true)
             return
         }
@@ -887,18 +923,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (target.state == 0) {
             showFeedback("这台设备现在没连着，正在尝试切换；不在附近的话会超时恢复原样", toastToo = false)
         }
-        if (!beginOp(
-                key = "dualsw",
-                doingText = "正在切换双连接设备…",
-                successText = "已切换到「${target.name}」",
-                ackCmd = 330,
-                confirmCmds = intArrayOf(587, 585),
-                checker = { gaia.st.dualDevices.any { it.mac == target.mac && it.state == 2 } },
-                rollback = { if (gaia.usable()) gaia.sendForce(585) },
-                timeoutMs = 4000L,
-                ackFailureOnly = true
-            )
-        ) return
+        val op = beginOp(
+            key = "dualsw",
+            doingText = "正在切换双连接设备…",
+            successText = "已切换到「${target.name}」",
+            ackCmd = 330,
+            confirmCmds = intArrayOf(587, 585),
+            checker = { gaia.st.dualDevices.any { it.mac == target.mac && it.state == 2 } },
+            rollback = { if (gaia.usable()) gaia.sendForce(585) },
+            timeoutMs = 4000L,
+            ackFailureOnly = true
+        ) ?: return
         _uiState.update { it.copy(dualPendingMac = target.mac, dualPendingAction = "switch") }
         val p = ByteArrayOutputStream()
         for (dev in gaia.st.dualDevices) {
@@ -908,34 +943,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = gaia.sendAwaitWrite(27, 330, p.toByteArray())
             if (res.isFailure) {
-                failOp("dualsw", "切换双连接失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
+                failOp(op, "切换双连接失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
                 return@launch
             }
+            armOpTimeout(op)
             delay(600L)
-            if (gaia.usable()) gaia.sendForce(585)
+            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
             delay(2100L)
-            if (gaia.usable() && pendingOps.containsKey("dualsw")) gaia.sendForce(585)
+            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
         }
     }
 
     fun dualDisconnect(target: DualDevice) {
-        if (pendingOps.containsKey("dual") || pendingOps.containsKey("dualdel")) {
+        if (opRegistry.contains("dual") || opRegistry.contains("dualdel")) {
             showFeedback("双连接操作进行中，等它完成再试", toastToo = true)
             return
         }
         removePending("dualsw")
-        if (!beginOp(
-                key = "dualsw",
-                doingText = "正在断开双连接设备…",
-                successText = "已断开「${target.name}」",
-                ackCmd = 330,
-                confirmCmds = intArrayOf(587, 585),
-                checker = { gaia.st.dualDevices.any { it.mac == target.mac && it.state == 0 } },
-                rollback = { if (gaia.usable()) gaia.sendForce(585) },
-                timeoutMs = 4000L,
-                ackFailureOnly = true
-            )
-        ) return
+        val op = beginOp(
+            key = "dualsw",
+            doingText = "正在断开双连接设备…",
+            successText = "已断开「${target.name}」",
+            ackCmd = 330,
+            confirmCmds = intArrayOf(587, 585),
+            checker = { gaia.st.dualDevices.any { it.mac == target.mac && it.state == 0 } },
+            rollback = { if (gaia.usable()) gaia.sendForce(585) },
+            timeoutMs = 4000L,
+            ackFailureOnly = true
+        ) ?: return
         _uiState.update { it.copy(dualPendingMac = target.mac, dualPendingAction = "disconnect") }
         val p = ByteArrayOutputStream()
         for (dev in gaia.st.dualDevices) {
@@ -945,18 +980,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = gaia.sendAwaitWrite(27, 330, p.toByteArray())
             if (res.isFailure) {
-                failOp("dualsw", "断开双连接失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
+                failOp(op, "断开双连接失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
                 return@launch
             }
+            armOpTimeout(op)
             delay(600L)
-            if (gaia.usable()) gaia.sendForce(585)
+            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
             delay(2100L)
-            if (gaia.usable() && pendingOps.containsKey("dualsw")) gaia.sendForce(585)
+            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
         }
     }
 
     fun deleteDualPairing(dev: DualDevice) {
-        if (pendingOps.containsKey("dual") || pendingOps.containsKey("dualsw")) {
+        if (opRegistry.contains("dual") || opRegistry.contains("dualsw")) {
             showFeedback("双连接操作进行中，等它完成再试", toastToo = true)
             return
         }
@@ -966,26 +1002,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             gaia.sendForce(608)
             return
         }
-        if (!beginOp(
-                key = "dualdel",
-                doingText = "正在删除配对记录…",
-                successText = "配对记录已删除",
-                ackCmd = 333,
-                confirmCmds = intArrayOf(585),
-                checker = { gaia.st.dualDevices.none { it.mac == dev.mac } },
-                rollback = { gaia.send(585) },
-                timeoutMs = 4000L,
-                ackFailureOnly = true
-            )
-        ) return
-        viewModelScope.launch { delay(2700L); gaia.send(585) }
+        val op = beginOp(
+            key = "dualdel",
+            doingText = "正在删除配对记录…",
+            successText = "配对记录已删除",
+            ackCmd = 333,
+            confirmCmds = intArrayOf(585),
+            checker = { gaia.st.dualDevices.none { it.mac == dev.mac } },
+            rollback = { if (gaia.usable()) gaia.sendForce(585) },
+            timeoutMs = 4000L,
+            ackFailureOnly = true
+        ) ?: return
         if (dev.macBytes.size != 6) {
-            failOp("dualdel", "这台设备的地址读错了，刷新双连后再试")
+            failOp(op, "这台设备的地址读错了，刷新双连后再试")
             return
         }
         val lm = GaiaClient.macBytes(st.localMac)
         if (lm == null) {
-            failOp("dualdel", "本机地址读错了，刷新双连后再试")
+            failOp(op, "本机地址读错了，刷新双连后再试")
             return
         }
         val p = ByteArrayOutputStream().apply {
@@ -995,21 +1029,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val res = gaia.sendAwaitWrite(27, 333, p)
             if (res.isFailure) {
-                failOp("dualdel", "删除配对记录失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
+                failOp(op, "删除配对记录失败：${res.exceptionOrNull()?.message ?: "发送未写出"}")
                 return@launch
             }
+            armOpTimeout(op)
             delay(600L)
-            if (gaia.usable()) gaia.sendForce(585)
+            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
+            delay(2100L)
+            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
         }
     }
 
     fun refreshDual() {
-        runRefreshOp("ref_dual", "双连接", intArrayOf(608, 588, 585)) {
-            val r1 = gaia.sendForceAwaitWrite(608)
-            val r2 = gaia.sendForceAwaitWrite(588)
-            val r3 = gaia.sendForceAwaitWrite(585)
-            r1.isSuccess || r2.isSuccess || r3.isSuccess
-        }
+        runRefreshOp(
+            key = "ref_dual",
+            label = "双连接",
+            items = listOf(
+                608 to { gaia.sendForceAwaitWrite(608) },
+                588 to { gaia.sendForceAwaitWrite(588) },
+                585 to { gaia.sendForceAwaitWrite(585) }
+            )
+        )
     }
 
     // ---- 设置项 ----
@@ -1064,6 +1104,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun resetProtocolNegotiation() {
+        gaia.resetProtocolNegotiation()
+        showFeedback("已清除协议版本协商缓存，下次连接将重新探测 v4/v3", toastToo = true)
+    }
+
     fun setFgService(enabled: Boolean) {
         gaia.setFgService(enabled)
         _uiState.update { it.copy(fgService = enabled) }
@@ -1113,7 +1158,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             deviceMac = st.deviceMac,
             localMac = st.localMac,
             sn = st.sn,
-            dualDevices = st.dualDevices
+            dualDevices = st.dualDevices,
+            extraNames = gaia.knownSensitiveNames(),
+            extraMacs = gaia.knownSensitiveMacs(),
+            extraSns = gaia.knownSensitiveSns()
         )
     }
 
@@ -1128,11 +1176,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             deviceMac = st.deviceMac,
             localMac = st.localMac,
             sn = st.sn,
-            dualDevices = st.dualDevices
+            dualDevices = st.dualDevices,
+            extraNames = gaia.knownSensitiveNames(),
+            extraMacs = gaia.knownSensitiveMacs(),
+            extraSns = gaia.knownSensitiveSns()
         )
     }
 
-    // ---- 待确认操作管理 ----
+    // ---- 待确认操作管理（条目 6/7：严格 opId 身份校验 + 写出后再起算读回超时） ----
     private fun beginOp(
         key: String,
         doingText: String,
@@ -1143,15 +1194,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         rollback: (() -> Unit)?,
         timeoutMs: Long = 2500L,
         ackFailureOnly: Boolean = true,
-        onSuccess: (() -> Unit)? = null
-    ): Boolean {
-        if (pendingOps.containsKey(key)) {
+        onSuccess: (() -> Unit)? = null,
+        refreshTracker: RefreshTracker? = null
+    ): PendingOp? {
+        if (opRegistry.contains(key)) {
             showFeedback("正在处理中…", toastToo = false)
-            return false
+            return null
         }
         if (!gaia.usable()) {
             showFeedback("未连接或链路无响应，操作失败", toastToo = true)
-            return false
+            return null
         }
         val op = PendingOp(
             key = key,
@@ -1162,43 +1214,95 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             checker = checker,
             rollback = rollback,
             gen = gaia.gen(),
+            timeoutMs = timeoutMs,
             ackFailureOnly = ackFailureOnly,
-            onSuccess = onSuccess
+            onSuccess = onSuccess,
+            refreshTracker = refreshTracker
         )
-        op.timeoutJob = viewModelScope.launch {
-            delay(timeoutMs)
-            if (op.readbackReceived && op.checker?.invoke() == true) {
-                succeedOp(key, op)
-                return@launch
-            }
-            if (pendingOps[key] !== op) return@launch
-            removePending(key)
-            op.rollback?.invoke()
-            showFeedback("${op.label}没等到耳机读回确认，可能没生效，以当前显示为准", toastToo = true)
-        }
-        pendingOps[key] = op
+        op.opId = opRegistry.register(key, op)
+        // 写阶段安全兜底超时（正常情况下写出完成后 armOpTimeout 会改用精确的读回 timeoutMs）
+        scheduleOpTimeout(op, timeoutMs + 4000L)
         syncPendingKeys()
         showFeedback(doingText, toastToo = false)
-        return true
+        return op
     }
 
-    private fun succeedOp(key: String, op: PendingOp) {
-        if (pendingOps[key] !== op) return
-        removePending(key)
-        op.onSuccess?.invoke()
-        showFeedback(op.successText, toastToo = true)
+    /** 写出 flush 完成后重新起算读回超时，杜绝队列拥堵抢占读回时间窗（条目 6）。 */
+    private fun armOpTimeout(op: PendingOp) {
+        if (!isOpActive(op)) return
+        scheduleOpTimeout(op, op.timeoutMs)
     }
 
-    private fun failOp(key: String, msg: String) {
-        val op = removePending(key) ?: return
-        op.rollback?.invoke()
+    private fun scheduleOpTimeout(op: PendingOp, waitMs: Long) {
+        op.timeoutJob?.cancel()
+        op.timeoutJob = viewModelScope.launch {
+            delay(waitMs)
+            if (!isOpActive(op)) return@launch
+            val tracker = op.refreshTracker
+            if (tracker != null) {
+                when (val outcome = tracker.evaluateTimeout()) {
+                    is RefreshTracker.Outcome.Complete -> succeedOp(op)
+                    is RefreshTracker.Outcome.Incomplete -> {
+                        val removed = opRegistry.removeIfMatches(op.key, op.opId) ?: return@launch
+                        removed.timeoutJob?.cancel()
+                        syncPendingKeys()
+                        val msg = if (outcome.received.isEmpty()) {
+                            "刷新${removed.label}失败：未收到耳机响应"
+                        } else {
+                            "刷新${removed.label}部分失败：${outcome.missing.size}/${tracker.requiredTokens.size} 项未响应"
+                        }
+                        showFeedback(msg, toastToo = true)
+                    }
+                }
+                return@launch
+            }
+            if (op.readbackReceived && op.checker?.invoke() == true) {
+                succeedOp(op)
+                return@launch
+            }
+            val removed = opRegistry.removeIfMatches(op.key, op.opId) ?: return@launch
+            removed.timeoutJob?.cancel()
+            if (removed.key == "dualsw") {
+                _uiState.update { it.copy(dualPendingMac = "", dualPendingAction = "") }
+            }
+            syncPendingKeys()
+            removed.rollback?.invoke()
+            showFeedback("${removed.label}没等到耳机读回确认，可能没生效，以当前显示为准", toastToo = true)
+        }
+    }
+
+    private fun isOpActive(op: PendingOp): Boolean {
+        val cur = opRegistry.get(op.key) ?: return false
+        return cur.first == op.opId
+    }
+
+    private fun succeedOp(op: PendingOp) {
+        val removed = opRegistry.removeIfMatches(op.key, op.opId) ?: return
+        removed.timeoutJob?.cancel()
+        if (removed.key == "dualsw") {
+            _uiState.update { it.copy(dualPendingMac = "", dualPendingAction = "") }
+        }
+        syncPendingKeys()
+        removed.onSuccess?.invoke()
+        showFeedback(removed.successText, toastToo = true)
+    }
+
+    /** 条目 7：严格按 opId 校验身份，旧 op 迟到的失败回调绝不会误杀同 key 的新重试。 */
+    private fun failOp(op: PendingOp, msg: String) {
+        val removed = opRegistry.removeIfMatches(op.key, op.opId) ?: return
+        removed.timeoutJob?.cancel()
+        if (removed.key == "dualsw") {
+            _uiState.update { it.copy(dualPendingMac = "", dualPendingAction = "") }
+        }
+        syncPendingKeys()
+        removed.rollback?.invoke()
         showFeedback(msg, toastToo = true)
     }
 
     private fun failAllPending() {
-        if (pendingOps.isEmpty()) return
-        val all = pendingOps.values.toList()
-        pendingOps.clear()
+        val all = opRegistry.clearAll()
+        if (all.isEmpty()) return
+        _uiState.update { it.copy(dualPendingMac = "", dualPendingAction = "") }
         syncPendingKeys()
         for (op in all) {
             op.timeoutJob?.cancel()
@@ -1208,7 +1312,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun removePending(key: String): PendingOp? {
-        val op = pendingOps.remove(key)
+        val op = opRegistry.removeAny(key)
         op?.timeoutJob?.cancel()
         if (key == "dualsw") {
             _uiState.update { it.copy(dualPendingMac = "", dualPendingAction = "") }
@@ -1218,7 +1322,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun syncPendingKeys() {
-        _uiState.update { it.copy(pendingKeys = pendingOps.keys.toSet()) }
+        _uiState.update { it.copy(pendingKeys = opRegistry.keys()) }
     }
 
     fun showFeedback(s: String, toastToo: Boolean) {

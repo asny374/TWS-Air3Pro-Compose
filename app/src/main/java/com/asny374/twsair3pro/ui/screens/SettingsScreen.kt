@@ -60,7 +60,7 @@ fun SettingsScreen(
     ui: MainUiState,
     hasNotifPerm: Boolean,
     notifPermanentlyDenied: Boolean,
-    onRequestPerms: () -> Unit,
+    onRequestNotifPerm: ((() -> Unit)?) -> Unit,
     onOpenAppSettings: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -145,13 +145,15 @@ fun SettingsScreen(
                 value = if (ui.fgService) 1 else 0,
                 onToggle = { v ->
                     if (v == 1 && !hasNotifPerm) {
+                        // 条目 12：无通知权限时不抢先置开；用户授权后在回调里开启，拒绝则保持关闭
                         if (notifPermanentlyDenied) {
-                            vm.showFeedback("通知权限已被拒绝，请点下方「去设置」开启通知以显示保活状态", toastToo = true)
+                            vm.showFeedback("通知权限已被拒绝，请先点下方「去设置」开启通知后再打开保活", toastToo = true)
                         } else {
-                            onRequestPerms()
+                            onRequestNotifPerm { vm.setFgService(true) }
                         }
+                    } else {
+                        vm.setFgService(v == 1)
                     }
-                    vm.setFgService(v == 1)
                 }
             )
             Text(
@@ -173,7 +175,7 @@ fun SettingsScreen(
                     )
                     if (!hasNotifPerm) {
                         Button(onClick = {
-                            if (notifPermanentlyDenied) onOpenAppSettings() else onRequestPerms()
+                            if (notifPermanentlyDenied) onOpenAppSettings() else onRequestNotifPerm(null)
                         }) {
                             Text(if (notifPermanentlyDenied) "去设置" else "申请权限")
                         }
@@ -231,6 +233,10 @@ fun SettingsScreen(
                         onClick = { vm.setFramePolicy(1) },
                         label = { Text("官方统一策略") }
                     )
+                }
+                Spacer(Modifier.height(8.dp))
+                FilledTonalButton(onClick = { vm.resetProtocolNegotiation() }) {
+                    Text("重置协议协商缓存")
                 }
             }
 

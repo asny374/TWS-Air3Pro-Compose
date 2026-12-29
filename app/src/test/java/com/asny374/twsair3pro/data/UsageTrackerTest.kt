@@ -14,7 +14,6 @@ class UsageTrackerTest {
             start = 1000L,
             end = 1000L + 3_600_000L,
             activeMs = 3_600_000L,
-            // 降噪开启了 60 分钟（其中 30 分钟在充电），真实放电只有 30 分钟且掉电 5% => 真实耗电率应为 10%/h
             ancMs = longArrayOf(3_600_000L, 0L, 0L),
             disAncMsL = longArrayOf(1_800_000L, 0L, 0L),
             dropAncL = intArrayOf(5, 0, 0),
@@ -23,6 +22,37 @@ class UsageTrackerTest {
         )
         val rate = UsageTracker.computeRatePerHour(listOf(s), left = true, mode = 0)
         assertEquals(10.0, rate, 0.01)
+    }
+
+    @Test
+    fun dischargeIntervalSkipsBatteryRiseAndAbnormalDropWithoutInflatingDenominator() {
+        val s = UsageTracker.Session(
+            ancSegMode = 0,
+            lastL = 80,
+            lastR = 80,
+            lastChargeBits = 0
+        )
+        // 1. Battery went UP (80 -> 85, e.g. charged in between): MUST NOT add dt to disMs!
+        UsageTracker.recordDischargeInterval(s, l = 85, r = 80, chargeBits = 0, dt = 300_000L, pureAncMode = true)
+        assertEquals(0L, s.disMsL)
+        assertEquals(0L, s.disAncMsL[0])
+        assertEquals(0, s.dropL)
+        // Right ear stayed flat (d=0): counts dt cleanly
+        assertEquals(300_000L, s.disMsR)
+
+        // 2. Abnormal >20% jump (80 -> 50): MUST NOT add dt OR drop!
+        UsageTracker.recordDischargeInterval(s, l = 50, r = 50, chargeBits = 0, dt = 300_000L, pureAncMode = true)
+        assertEquals(0L, s.disMsL)
+        assertEquals(0, s.dropL)
+        assertEquals(300_000L, s.disMsR)
+        assertEquals(0, s.dropR)
+
+        // 3. Normal 5% discharge (80 -> 75): counts both dt and drop
+        UsageTracker.recordDischargeInterval(s, l = 75, r = 75, chargeBits = 0, dt = 300_000L, pureAncMode = true)
+        assertEquals(300_000L, s.disMsL)
+        assertEquals(300_000L, s.disAncMsL[0])
+        assertEquals(5, s.dropL)
+        assertEquals(5, s.dropAncL[0])
     }
 
     @Test
@@ -39,11 +69,8 @@ class UsageTrackerTest {
     @Test
     fun staleCaseBatteryBaselineIsRejectedForInferredCharge() {
         val end = 10_000_000L
-        // 断连前 10 分钟刚读到实时盒电量 -> 允许作为基线
         assertTrue(UsageTracker.shouldUseCaseBaseline(40, end - 10 * 60_000L, end))
-        // 断连前 45 分钟的陈旧盒电量 -> 拒绝，防止误算充电记录
         assertFalse(UsageTracker.shouldUseCaseBaseline(40, end - 45 * 60_000L, end))
-        // 无时间戳或无效电量 -> 拒绝
         assertFalse(UsageTracker.shouldUseCaseBaseline(40, 0L, end))
         assertFalse(UsageTracker.shouldUseCaseBaseline(-1, end - 1000L, end))
     }
@@ -72,7 +99,6 @@ class UsageTrackerTest {
         assertEquals(2300L, decoded.disAncMsR[2])
         assertEquals(180L, decoded.eCaseAt)
 
-        // 兼容旧版 23 列格式与 29 列格式
         val legacy23 = "100,200,100,90,88,70,80,78,65,1000,2000,3000,3,2,1,4,1,1,5000,6000,6,6,手动断开"
         val d23 = UsageTracker.dec(legacy23)
         assertNotNull(d23)

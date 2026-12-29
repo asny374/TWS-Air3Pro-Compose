@@ -2,6 +2,7 @@ package com.asny374.twsair3pro.bluetooth
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -9,9 +10,16 @@ import org.junit.Test
 class GaiaFrameParserTest {
 
     private class MemoryStore : GaiaVersionNegotiator.Store {
-        private val map = mutableMapOf<String, Int>()
-        override fun getInt(key: String, def: Int): Int = map[key] ?: def
-        override fun putInt(key: String, value: Int) { map[key] = value }
+        private val ints = mutableMapOf<String, Int>()
+        private val longs = mutableMapOf<String, Long>()
+        override fun getInt(key: String, def: Int): Int = ints[key] ?: def
+        override fun putInt(key: String, value: Int) { ints[key] = value }
+        override fun getLong(key: String, def: Long): Long = longs[key] ?: def
+        override fun putLong(key: String, value: Long) { longs[key] = value }
+        override fun remove(key: String) {
+            ints.remove(key)
+            longs.remove(key)
+        }
     }
 
     private fun buildFrame(ver: Int, flags: Int, vendor: Int, cmd: Int, payload: ByteArray): ByteArray {
@@ -41,18 +49,14 @@ class GaiaFrameParserTest {
     }
 
     @Test
-    fun recoversAfterBadChecksumFakeVendorAndValidVendorStallHeader() {
-        // 1. 非法 vendor 假帧头
+    fun recoversAfterBadChecksumFakeVendorAndImplausibleLenHeader() {
         val fakeBadVendor = byteArrayOf(0xFF.toByte(), 0x03, 0x00, 0xFF.toByte(), 0x99.toByte(), 0x99.toByte(), 0x00, 0x01)
-        // 2. 合法 vendor=27 但声明长度=255 的假帧头（不应堵死后续合法帧）
+        // cmd=519 battery claiming len=255 exceeds maxPlausiblePayloadLen(32) -> immediately rejected as fake header
         val fakeStallHeader = byteArrayOf(0xFF.toByte(), 0x03, 0x00, 0xFF.toByte(), 0x00, 0x1B, 0x02, 0x07)
-        // 3. 坏校验和帧（应被丢弃且不阻断后续帧）
         val badChecksum = buildFrame(3, 1, 27, 560, byteArrayOf(0, 0, 4, 0)).also {
             it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0x55).toByte()
         }
-        // 4. 坏版本帧 v2
         val badVersion = buildFrame(2, 0, 27, 519, byteArrayOf(0, 80, 75, 90, 0))
-        // 5. 末尾合法帧
         val valid = buildFrame(4, 1, 27, 519 or 0x8000, byteArrayOf(0, 80, 75, 90, 0))
 
         val stream = fakeBadVendor + fakeStallHeader + badChecksum + badVersion + valid
@@ -69,65 +73,99 @@ class GaiaFrameParserTest {
     }
 
     @Test
-    fun truncatedFrameAtEndDoesNotEmitOrCorruptStream() {
-        val full = buildFrame(4, 0, 27, 519 or 0x8000, byteArrayOf(0, 80, 75, 90, 0))
-        val truncated = full.copyOf(full.size - 2)
-        val res = GaiaClient.extractFramesDetailed(truncated)
-        assertEquals(0, res.frames.size)
-        assertEquals(0, res.consumed)
+    fun fragmentedLongFrameWithEmbeddedFrameLikeBytesIsNotFalselyKilled() {
+        // Real cmd=548 payload that happens to contain an embedded frame-like byte sequence
+        val embeddedFake = buildFrame(3, 0, 27, 519 or 0x8000, byteArrayOf(0, 1, 1, 1, 0))
+        val payload = byteArrayOf(0, 0, 40) + "{\"V\":\"1.2.3\"}".toByteArray() + embeddedFake + "tail-bytes".toByteArray()
+        val full548 = buildFrame(3, 0, 27, 548, payload)
+        // First RFCOMM chunk cuts off the last 5 bytes of the real 548 frame
+        val part1 = full548.copyOf(full548.size - 5)
+
+        val res1 = GaiaClient.extractFramesDetailed(part1)
+        // Must wait for remaining bytes instead of skipping real header and emitting the embedded fake 519!
+        assertEquals(0, res1.frames.size)
+        assertEquals(0, res1.consumed)
+
+        // Once remaining bytes arrive, full 548 frame parses cleanly
+        val res2 = GaiaClient.extractFramesDetailed(full548)
+        assertEquals(1, res2.frames.size)
+        assertEquals(548, res2.frames[0].cmd)
+        assertEquals(full548.size, res2.consumed)
     }
 
     @Test
-    fun inboundGateBlocksPreHandshakeAndTruncatedPayloads() {
-        // 握手前：519 / 560 / 548 一律拒绝，防止刷新心跳与落盘
+    fun inboundGateEnforcesHandshakeNegotiatedVersionAndNonEmptyPayloads() {
+        // Pre-handshake blocks everything except valid 768
         assertTrue(GaiaInboundGate.validate(4, 27, 519 or 0x8000, byteArrayOf(0, 80, 75, 90, 0), handshakeOk = false) is GaiaInboundGate.Verdict.Reject)
-        assertTrue(GaiaInboundGate.validate(3, 27, 560 or 0x8000, byteArrayOf(0, 0, 4, 0), handshakeOk = false) is GaiaInboundGate.Verdict.Reject)
-        assertTrue(GaiaInboundGate.validate(3, 27, 548, byteArrayOf(0, 0, 2, 123, 125), handshakeOk = false) is GaiaInboundGate.Verdict.Reject)
-        // 握手前：截断的 768 拒绝；合法 768 通过
         assertTrue(GaiaInboundGate.validate(4, 10, 768 or 0x8000, byteArrayOf(0), handshakeOk = false) is GaiaInboundGate.Verdict.Reject)
         assertTrue(GaiaInboundGate.validate(4, 10, 768 or 0x8000, byteArrayOf(0, 4), handshakeOk = false) is GaiaInboundGate.Verdict.Accept)
 
-        // 握手后：截断的 519 / 560 与未知指令一律拒绝
-        assertTrue(GaiaInboundGate.validate(4, 27, 519 or 0x8000, byteArrayOf(0, 80), handshakeOk = true) is GaiaInboundGate.Verdict.Reject)
-        assertTrue(GaiaInboundGate.validate(3, 27, 560 or 0x8000, byteArrayOf(0, 1), handshakeOk = true) is GaiaInboundGate.Verdict.Reject)
-        assertTrue(GaiaInboundGate.validate(3, 27, 9999, byteArrayOf(0, 1, 2), handshakeOk = true) is GaiaInboundGate.Verdict.Reject)
-        assertTrue(GaiaInboundGate.validate(5, 27, 519 or 0x8000, byteArrayOf(0, 80, 75, 90, 0), handshakeOk = true) is GaiaInboundGate.Verdict.Reject)
+        // Post-handshake enforces negotiated allowedVersions (e.g., unified v3 rejects v4)
+        assertTrue(
+            GaiaInboundGate.validate(4, 27, 519 or 0x8000, byteArrayOf(0, 80, 75, 90, 0), handshakeOk = true, allowedVersions = setOf(3))
+                is GaiaInboundGate.Verdict.Reject
+        )
+        assertTrue(
+            GaiaInboundGate.validate(3, 27, 519 or 0x8000, byteArrayOf(0, 80, 75, 90, 0), handshakeOk = true, allowedVersions = setOf(3))
+                is GaiaInboundGate.Verdict.Accept
+        )
 
-        // 握手后：合法 519 通过
-        assertTrue(GaiaInboundGate.validate(4, 27, 519 or 0x8000, byteArrayOf(0, 80, 75, 90, 0), handshakeOk = true) is GaiaInboundGate.Verdict.Accept)
+        // Empty payload responses must be rejected (cannot refresh heartbeat)
+        assertTrue(GaiaInboundGate.validate(3, 27, 539 or 0x8000, ByteArray(0), handshakeOk = true) is GaiaInboundGate.Verdict.Reject)
+        assertTrue(GaiaInboundGate.validate(3, 27, 585 or 0x8000, ByteArray(0), handshakeOk = true) is GaiaInboundGate.Verdict.Reject)
+        assertTrue(GaiaInboundGate.validate(3, 27, 304 or 0x8000, ByteArray(0), handshakeOk = true) is GaiaInboundGate.Verdict.Reject)
+        assertTrue(GaiaInboundGate.validate(3, 27, 304 or 0x8000, byteArrayOf(0), handshakeOk = true) is GaiaInboundGate.Verdict.Accept)
     }
 
     @Test
-    fun versionNegotiatorPersistsPerMacAndDowngradesOnFailure() {
+    fun versionNegotiatorRequiresThresholdSupportsTtlResetAndSnapshotsManualPolicy() {
         val store = MemoryStore()
         val neg = GaiaVersionNegotiator(store)
         val macA = "AA:BB:CC:00:00:01"
         val macB = "AA:BB:CC:00:00:02"
+        val t0 = 10_000_000L
 
-        // MAC A: 首次尝试 v4 失败 -> 降级 v3 -> 握手成功并按 MAC 保存
-        assertEquals(4, neg.beginSession(macA, manualPolicy = 0))
+        // MAC A: v4 handshake timeout -> v3 -> saved per MAC
+        assertEquals(4, neg.beginSession(macA, manualPolicy = 0, now = t0))
         val down = neg.onHandshakeFailure("timeout")
         assertTrue(down is GaiaVersionNegotiator.DowngradeResult.TryVersion)
         assertEquals(3, (down as GaiaVersionNegotiator.DowngradeResult.TryVersion).ver)
-        assertEquals(3, neg.versionFor(768, manualPolicy = 0))
-        neg.onHandshakeSuccess(macA, responseFrameVer = 3, manualPolicy = 0)
+        assertTrue(neg.onHandshakeSuccess(macA, responseFrameVer = 3))
 
-        // MAC A 下次连接直接沿用保存的 v3，且不再混发 v4
-        assertEquals(3, neg.beginSession(macA, manualPolicy = 0))
-        assertEquals(3, neg.versionFor(519, manualPolicy = 0))
+        assertEquals(3, neg.beginSession(macA, manualPolicy = 0, now = t0))
+        assertEquals(3, neg.versionFor(519))
+        assertEquals(setOf(3), neg.allowedInboundVersions(handshakeOk = true))
 
-        // MAC B 独立协商，不受 MAC A 影响，v4 握手成功保存 v4 分层
-        assertEquals(4, neg.beginSession(macB, manualPolicy = 0))
-        neg.onHandshakeSuccess(macB, responseFrameVer = 4, manualPolicy = 0)
-        assertEquals(4, neg.versionFor(519, manualPolicy = 0))
-        assertEquals(3, neg.versionFor(560, manualPolicy = 0))
+        // MAC B: v4 handshake succeeds; a SINGLE transient 519 error does NOT permanently downgrade!
+        assertEquals(4, neg.beginSession(macB, manualPolicy = 0, now = t0))
+        assertTrue(neg.onHandshakeSuccess(macB, responseFrameVer = 4))
+        assertEquals(4, neg.versionFor(519))
+        assertFalse(neg.onVendor27V4Rejected(macB, now = t0 + 1000L))
+        assertEquals(4, neg.versionFor(519))
 
-        // MAC B 运行期若 v4 查询被拒 -> 自动降级该 MAC 到统一 v3 并持久化
-        assertTrue(neg.onVendor27V4Rejected(macB))
-        assertEquals(3, neg.versionFor(519, manualPolicy = 0))
+        // A valid v4 response resets consecutive reject count
+        neg.onVendor27V4Success()
+        assertFalse(neg.onVendor27V4Rejected(macB, now = t0 + 2000L))
+        // Second consecutive v4 reject triggers downgrade with 7-day TTL
+        assertTrue(neg.onVendor27V4Rejected(macB, now = t0 + 3000L))
+        assertEquals(3, neg.versionFor(519))
 
-        // 两版本均失败 -> 明确返回 Failed
-        assertEquals(4, neg.beginSession("FF:EE:DD:CC:BB:AA", manualPolicy = 0))
+        // Within 7 days, reconnect keeps v3; after 7 days TTL, auto re-probes v4 layered!
+        assertEquals(4, neg.beginSession(macB, manualPolicy = 0, now = t0 + 100_000L))
+        assertEquals(3, neg.versionFor(519))
+        assertEquals(4, neg.beginSession(macB, manualPolicy = 0, now = t0 + GaiaVersionNegotiator.DOWNGRADE_TTL_MS + 5_000L))
+        assertEquals(4, neg.versionFor(519))
+
+        // Manual policy is snapshotted per session (mid-session policy edits don't mutate in-flight queries)
+        assertEquals(4, neg.beginSession(macB, manualPolicy = 1, now = t0))
+        assertEquals(3, neg.versionFor(519))
+
+        // Explicit profile clear resets saved v3 back to v4 probe
+        neg.clearProfile(macA)
+        assertEquals(4, neg.beginSession(macA, manualPolicy = 0, now = t0))
+
+        // Both versions failing returns Failed
+        assertEquals(4, neg.beginSession("FF:EE:DD:CC:BB:AA", manualPolicy = 0, now = t0))
         assertTrue(neg.onHandshakeFailure("t1") is GaiaVersionNegotiator.DowngradeResult.TryVersion)
         assertTrue(neg.onHandshakeFailure("t2") is GaiaVersionNegotiator.DowngradeResult.Failed)
     }

@@ -4,10 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val releaseKeystorePath = System.getenv("KEYSTORE_FILE") ?: ""
-val releaseKeystorePass = System.getenv("KEYSTORE_PASS") ?: ""
-val releaseKeyAlias = System.getenv("KEYSTORE_ALIAS") ?: "twsair3pro"
-val releaseKeyPass = System.getenv("KEY_PASS") ?: releaseKeystorePass
+val releaseKeystorePath = System.getenv("KEYSTORE_FILE").orEmpty()
+val releaseKeystorePass = System.getenv("KEYSTORE_PASS").orEmpty()
+val releaseKeyAlias = System.getenv("KEYSTORE_ALIAS").takeUnless { it.isNullOrBlank() } ?: "twsair3pro"
+val releaseKeyPass = System.getenv("KEY_PASS").takeUnless { it.isNullOrBlank() } ?: releaseKeystorePass
 val releaseKeystoreFile = if (releaseKeystorePath.isNotBlank()) file(releaseKeystorePath) else null
 val hasValidReleaseSigning = releaseKeystoreFile != null &&
     releaseKeystoreFile.exists() &&
@@ -70,7 +70,7 @@ android {
     }
 
     lint {
-        abortOnError = false
+        abortOnError = true
         checkReleaseBuilds = true
     }
 

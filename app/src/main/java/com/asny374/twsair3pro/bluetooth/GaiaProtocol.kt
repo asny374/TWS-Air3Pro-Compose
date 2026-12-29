@@ -3,16 +3,25 @@ package com.asny374.twsair3pro.bluetooth
 import java.util.Locale
 
 /**
- * 按设备 MAC 协商与持久化 GAIA 帧版本，并提供明确降级路径（条目 9）。
+ * 按设备 MAC 协商与持久化 GAIA 帧版本，并提供可控降级与过期重探路径（条目 9）。
  * - 首次连接优先尝试 v4 握手，若失败或超时自动降级至 v3 并按 MAC 保存；
  * - 握手成功后记录协商结果，后续重连直接复用该设备已保存的版本；
- * - 若分层的 v4 vendor=27 查询（514..519）失败，支持自动降级为该 MAC 统一 v3。
+ * - 手动帧策略在 beginSession 时快照，整个连接周期内不变（真正符合“重新连接生效”）；
+ * - 运行期 514..519 v4 异常需连续/累计达到阈值才降级，且持久化带 7 天 TTL，支持自动重探与手动清除缓存。
  */
 internal class GaiaVersionNegotiator(private val store: Store) {
 
     interface Store {
         fun getInt(key: String, def: Int): Int
         fun putInt(key: String, value: Int)
+        fun getLong(key: String, def: Long): Long = def
+        fun putLong(key: String, value: Long) {}
+        fun remove(key: String) {}
+    }
+
+    companion object {
+        const val V4_REJECT_THRESHOLD = 2
+        const val DOWNGRADE_TTL_MS = 7L * 24 * 3600_000L
     }
 
     data class Profile(
@@ -26,54 +35,67 @@ internal class GaiaVersionNegotiator(private val store: Store) {
     }
 
     private val triedHandshakeVers = mutableSetOf<Int>()
+    private var consecutiveV4Rejects = 0
     @Volatile var activeMac: String = ""
         private set
     @Volatile var activeHandshakeVer: Int = 4
         private set
     @Volatile var activeLayeredQueries: Boolean = true
         private set
+    @Volatile var sessionManualPolicy: Int = 0
+        private set
 
     private fun normMac(mac: String): String = mac.trim().uppercase(Locale.US)
     private fun hsKey(mac: String): String = "protoHsVer_${normMac(mac)}"
     private fun layeredKey(mac: String): String = "protoLayered_${normMac(mac)}"
+    private fun layeredAtKey(mac: String): String = "protoLayeredAt_${normMac(mac)}"
 
-    fun loadProfile(mac: String): Profile {
+    fun loadProfile(mac: String, now: Long = System.currentTimeMillis()): Profile {
         val m = normMac(mac)
         if (m.isEmpty()) return Profile(handshakeVer = 4, layeredV4Queries = true)
         val savedHs = store.getInt(hsKey(m), -1)
         val savedLayered = store.getInt(layeredKey(m), -1)
+        val downgradedAt = store.getLong(layeredAtKey(m), 0L)
         val hs = if (savedHs == 3 || savedHs == 4) savedHs else 4
         val layered = when (savedLayered) {
-            0 -> false
+            0 -> {
+                // 降级记录超过 TTL 后自动放开重探，避免一次偶发异常导致永久棘轮降级
+                if (hs == 4 && downgradedAt > 0L && now - downgradedAt >= DOWNGRADE_TTL_MS) true else false
+            }
             1 -> true
             else -> hs == 4
         }
         return Profile(handshakeVer = hs, layeredV4Queries = layered)
     }
 
-    /** 开始一次新连接的版本协商，返回本次握手应使用的版本。 */
+    /** 开始一次新连接的版本协商，快照手动策略并返回本次握手应使用的版本。 */
     @Synchronized
-    fun beginSession(mac: String, manualPolicy: Int): Int {
+    fun beginSession(mac: String, manualPolicy: Int, now: Long = System.currentTimeMillis()): Int {
         activeMac = normMac(mac)
+        sessionManualPolicy = manualPolicy
         triedHandshakeVers.clear()
-        val profile = loadProfile(activeMac)
+        consecutiveV4Rejects = 0
+        val profile = loadProfile(activeMac, now)
         activeHandshakeVer = profile.handshakeVer
-        activeLayeredQueries = if (manualPolicy == 1) false else profile.layeredV4Queries
+        activeLayeredQueries = if (sessionManualPolicy == 1) false else profile.layeredV4Queries
         triedHandshakeVers.add(activeHandshakeVer)
         return activeHandshakeVer
     }
 
-    /** 握手成功：按 MAC 保存协商确认的帧版本与分层标志。 */
+    /** 握手成功：按 MAC 保存协商确认的帧版本与分层标志（若传入帧版本与当前在途尝试不匹配则返回 false）。 */
     @Synchronized
-    fun onHandshakeSuccess(mac: String, responseFrameVer: Int, manualPolicy: Int) {
+    fun onHandshakeSuccess(mac: String, responseFrameVer: Int, manualPolicy: Int = sessionManualPolicy): Boolean {
         val m = normMac(mac.ifEmpty { activeMac })
         val confirmedVer = if (responseFrameVer == 3 || responseFrameVer == 4) responseFrameVer else activeHandshakeVer
+        if (confirmedVer !in triedHandshakeVers) return false
         activeHandshakeVer = confirmedVer
-        activeLayeredQueries = if (manualPolicy == 1 || confirmedVer == 3) false else activeLayeredQueries
+        activeLayeredQueries = if (sessionManualPolicy == 1 || confirmedVer == 3) false else activeLayeredQueries
         if (m.isNotEmpty()) {
             store.putInt(hsKey(m), confirmedVer)
             store.putInt(layeredKey(m), if (activeLayeredQueries) 1 else 0)
+            if (activeLayeredQueries) store.remove(layeredAtKey(m))
         }
+        return true
     }
 
     /** 握手超时或返回异常状态时触发降级路径（v4 -> v3，或已存 v3 失败时回退试 v4；两者皆败返回 Failed）。 */
@@ -92,23 +114,57 @@ internal class GaiaVersionNegotiator(private val store: Store) {
         )
     }
 
-    /** 运行期 v4 查询失败（514..519 返回错误状态）时，按 MAC 降级为统一 v3。 */
+    /** 收到任意成功的 v4 查询回包时清零连续拒绝计数。 */
     @Synchronized
-    fun onVendor27V4Rejected(mac: String): Boolean {
-        if (!activeLayeredQueries) return false
+    fun onVendor27V4Success() {
+        consecutiveV4Rejects = 0
+    }
+
+    /**
+     * 运行期 v4 查询失败（514..519 返回错误状态）：
+     * 需连续拒绝达到阈值（V4_REJECT_THRESHOLD=2）才按 MAC 降级为统一 v3 并记录时间戳（7天 TTL 自动重探），
+     * 避免单次偶发忙碌报错把设备永久锁死在 v3。
+     */
+    @Synchronized
+    fun onVendor27V4Rejected(mac: String, now: Long = System.currentTimeMillis()): Boolean {
+        if (!activeLayeredQueries || sessionManualPolicy == 1) return false
+        consecutiveV4Rejects++
+        if (consecutiveV4Rejects < V4_REJECT_THRESHOLD) return false
         activeLayeredQueries = false
         val m = normMac(mac.ifEmpty { activeMac })
         if (m.isNotEmpty()) {
             store.putInt(layeredKey(m), 0)
+            store.putLong(layeredAtKey(m), now)
         }
         return true
     }
 
-    /** 解析某条指令应发出的帧版本（不再全设备硬编码）。 */
+    /** 清除指定 MAC 的版本协商持久化缓存，下次连接重新探测 v4。 */
     @Synchronized
-    fun versionFor(cmd: Int, manualPolicy: Int): Int {
+    fun clearProfile(mac: String) {
+        val m = normMac(mac.ifEmpty { activeMac })
+        if (m.isEmpty()) return
+        store.remove(hsKey(m))
+        store.remove(layeredKey(m))
+        store.remove(layeredAtKey(m))
+    }
+
+    /** 返回当前连接允许接收的入站帧版本集合（条目 10：校验协商版本而非仅校验 3/4 范围）。 */
+    @Synchronized
+    fun allowedInboundVersions(handshakeOk: Boolean): Set<Int> {
+        if (!handshakeOk) return setOf(3, 4)
+        return if (activeHandshakeVer == 3 && (!activeLayeredQueries || sessionManualPolicy == 1)) {
+            setOf(3)
+        } else {
+            setOf(3, 4)
+        }
+    }
+
+    /** 解析某条指令应发出的帧版本（使用本轮会话快照的手动策略，保证改策略在重连后生效）。 */
+    @Synchronized
+    fun versionFor(cmd: Int): Int {
         if (cmd == 768) return activeHandshakeVer
-        if (manualPolicy == 1) return 3
+        if (sessionManualPolicy == 1) return 3
         if (activeLayeredQueries && cmd in 514..519) return 4
         return 3
     }
@@ -116,8 +172,9 @@ internal class GaiaVersionNegotiator(private val store: Store) {
 
 /**
  * 入站帧严检门禁（条目 10）：
- * - 先验版本、vendor、握手门禁、载荷最小长度，再决定是否允许刷新心跳与更新状态；
- * - 握手完成前，除 vendor=10 cmd=768 以外的所有帧一律拒绝，绝不污染状态或落盘。
+ * - 先验协商帧版本、vendor、已知命令、握手门禁、载荷最小长度，再决定是否允许刷新心跳与更新状态；
+ * - 握手完成前，除 vendor=10 cmd=768 以外的所有帧一律拒绝，绝不污染状态或落盘；
+ * - 所有响应帧至少要求 1 字节状态载荷，杜绝空载荷响应刷新心跳。
  */
 internal object GaiaInboundGate {
 
@@ -132,15 +189,63 @@ internal object GaiaInboundGate {
         581, 585, 587, 588, 593, 594, 595, 608, 629, 630, 1289, 16387
     )
 
+    fun isKnownCmd(vendor: Int, rawCmd: Int): Boolean {
+        val cmd = rawCmd and 0x7FFF
+        return when (vendor) {
+            10 -> cmd == 768
+            27 -> cmd in KNOWN_VENDOR27_CMDS
+            else -> false
+        }
+    }
+
+    /** 返回命令的合理最大载荷长度，用于识别假帧头而不误杀真实长载荷分片帧（如 548/585/533）。 */
+    fun maxPlausiblePayloadLen(vendor: Int, rawCmd: Int): Int {
+        val cmd = rawCmd and 0x7FFF
+        if (vendor == 10) return if (cmd == 768) 32 else -1
+        if (vendor != 27 || cmd !in KNOWN_VENDOR27_CMDS) return -1
+        return when (cmd) {
+            548 -> 1024
+            585 -> 512
+            541 -> 256
+            539 -> 128
+            533 -> 64
+            else -> 32
+        }
+    }
+
+    fun minPayloadLen(vendor: Int, rawCmd: Int): Int {
+        val isResp = (rawCmd and 0x8000) != 0
+        val cmd = rawCmd and 0x7FFF
+        if (vendor == 10) return if (cmd == 768) 2 else -1
+        if (vendor != 27 || cmd !in KNOWN_VENDOR27_CMDS) return -1
+        return when (cmd) {
+            519, 560, 561 -> 4
+            514 -> 3
+            521, 630 -> 10
+            533 -> 19
+            608 -> 7
+            548 -> 3
+            539 -> 3
+            587 -> 8
+            525, 515, 523, 593, 594, 595, 516, 517, 544, 581, 585, 588, 629 -> 2
+            541, 16387 -> 1
+            else -> if (isResp) 1 else 1
+        }
+    }
+
     fun validate(
         ver: Int,
         vendor: Int,
         rawCmd: Int,
         payload: ByteArray,
-        handshakeOk: Boolean
+        handshakeOk: Boolean,
+        allowedVersions: Set<Int> = setOf(3, 4)
     ): Verdict {
         if (ver != 3 && ver != 4) {
             return Verdict.Reject("非法帧版本 v$ver")
+        }
+        if (ver !in allowedVersions) {
+            return Verdict.Reject("帧版本 v$ver 与协商结果 $allowedVersions 不一致")
         }
         if (vendor != 10 && vendor != 27) {
             return Verdict.Reject("非法 vendor=$vendor")
@@ -168,19 +273,9 @@ internal object GaiaInboundGate {
         }
         val isErrorResp = isResp && payload.isNotEmpty() && payload[0].toInt() != 0 && cmd != 548
         if (isErrorResp) {
-            // 错误应答交给上层立即失败 pendingOp，但绝不当作健康心跳或污染状态
             return Verdict.Accept
         }
-        val minLen = when (cmd) {
-            519, 560, 561 -> 4
-            514 -> 3
-            521, 630 -> 10
-            533 -> 19
-            608 -> 7
-            548 -> 3
-            525, 515, 523, 593, 594, 595, 516, 517, 544, 588, 629 -> 2
-            else -> 0
-        }
+        val minLen = minPayloadLen(vendor, rawCmd)
         if (minLen > 0 && payload.size < minLen) {
             return Verdict.Reject("cmd=$cmd 载荷被截断（实收 ${payload.size} < 需 $minLen）")
         }

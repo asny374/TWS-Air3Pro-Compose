@@ -113,7 +113,87 @@ object UsageTracker {
     private var cachedCharges: MutableList<Charge>? = null
     private var cachedCaseSamples: MutableList<LongArray>? = null
 
+    /** 已完成会话的增量耗电聚合缓存（条目 11：避免每帧电量回包整表扫描 sessions）。 */
+    private data class CompletedRateAgg(
+        var cutoffAt: Long = 0L,
+        var disMsL: Long = 0L,
+        var dropL: Int = 0,
+        var disMsR: Long = 0L,
+        var dropR: Int = 0,
+        val disAncMsL: LongArray = LongArray(3),
+        val dropAncL: IntArray = IntArray(3),
+        val disAncMsR: LongArray = LongArray(3),
+        val dropAncR: IntArray = IntArray(3)
+    )
+
+    private var completedAgg: CompletedRateAgg? = null
+
     internal const val CASE_BASELINE_FRESH_MS = 30 * 60 * 1000L
+
+    /**
+     * 纯函数放电区间记账（条目 11）：
+     * - 仅两端均未充电、电量有效且单间隔掉电在 0..20% 范围内时才累加时长 dt 与掉电 d；
+     * - 若电量不降反升（d < 0，说明间隔内曾充过电或回弹）或异常跳变（d > 20），dt 与 d 一并丢弃，避免拉低耗电率。
+     */
+    internal fun recordDischargeInterval(
+        s: Session,
+        l: Int,
+        r: Int,
+        chargeBits: Int,
+        dt: Long,
+        pureAncMode: Boolean
+    ) {
+        if (dt <= 0L) return
+        if (l >= 0 && s.lastL >= 0 && (chargeBits and 1) == 0 && (s.lastChargeBits and 1) == 0) {
+            val d = s.lastL - l
+            if (d in 0..20) {
+                s.disMsL += dt
+                if (pureAncMode) s.disAncMsL[s.ancSegMode] += dt
+                if (d > 0) {
+                    s.dropL += d
+                    if (pureAncMode) s.dropAncL[s.ancSegMode] += d
+                }
+            }
+        }
+        if (r >= 0 && s.lastR >= 0 && (chargeBits and 2) == 0 && (s.lastChargeBits and 2) == 0) {
+            val d = s.lastR - r
+            if (d in 0..20) {
+                s.disMsR += dt
+                if (pureAncMode) s.disAncMsR[s.ancSegMode] += dt
+                if (d > 0) {
+                    s.dropR += d
+                    if (pureAncMode) s.dropAncR[s.ancSegMode] += d
+                }
+            }
+        }
+    }
+
+    private fun invalidateCompletedAgg() {
+        completedAgg = null
+    }
+
+    private fun ensureCompletedAgg(c: Context, now: Long): CompletedRateAgg {
+        val existing = completedAgg
+        if (existing != null && now - existing.cutoffAt < 60 * 60_000L) {
+            return existing
+        }
+        val list = sessions(c)
+        val agg = CompletedRateAgg(cutoffAt = now)
+        for (s in list) {
+            agg.disMsL += s.disMsL
+            agg.dropL += s.dropL
+            agg.disMsR += s.disMsR
+            agg.dropR += s.dropR
+            for (m in 0..2) {
+                agg.disAncMsL[m] += s.disAncMsL[m]
+                agg.dropAncL[m] += s.dropAncL[m]
+                agg.disAncMsR[m] += s.disAncMsR[m]
+                agg.dropAncR[m] += s.dropAncR[m]
+            }
+        }
+        completedAgg = agg
+        return agg
+    }
 
     /** 仅当断连前 30 分钟内读到过实时盒电量时，才允许将其作为下次盒充电推断基线（条目 11）。 */
     internal fun shouldUseCaseBaseline(eCase: Int, eCaseAt: Long, sessionEnd: Long): Boolean =
@@ -185,6 +265,7 @@ object UsageTracker {
         val cutoff = System.currentTimeMillis() - KEEP_MS
         val keep = list.filter { it.end == 0L || it.end >= cutoff }.takeLast(MAX_SESSIONS)
         cachedSessions = keep.toMutableList()
+        invalidateCompletedAgg()
         prefs(c).edit().putString("usageSessions", keep.joinToString("\n") { enc(it) }).apply()
     }
 
@@ -253,14 +334,15 @@ object UsageTracker {
     private fun addCaseSample(c: Context, now: Long, v: Int) {
         val list = caseSamples(c)
         val last = list.lastOrNull()
-        if (last != null && last[1].toInt() == v && now - last[0] < 10 * 60 * 1000L) return
+        val valueChanged = last == null || last[1].toInt() != v
+        if (!valueChanged && now - last!![0] < 10 * 60 * 1000L) return
         list.add(longArrayOf(now, v.toLong()))
         val cutoff = now - KEEP_MS
         val keep = list.filter { it[0] >= cutoff }.takeLast(MAX_SAMPLES)
         cachedCaseSamples = keep.toMutableList()
         caseSamplesDirty = true
-        // 写入节流：最多 60s 落盘一次，断连时强制落盘（条目 11）
-        if (now - lastSaveCaseSamplesAt >= 60_000L) {
+        // 值变化时 15s 节流落盘（首次立即落盘），避免杀进程丢失最近 60s 采样
+        if (last == null || (valueChanged && now - lastSaveCaseSamplesAt >= 15_000L) || now - lastSaveCaseSamplesAt >= 30_000L) {
             flushCaseSamples(c, now)
         }
     }
@@ -277,6 +359,7 @@ object UsageTracker {
         val now = System.currentTimeMillis()
         if (!force && now - lastSaveCurAt < 30_000L) return
         lastSaveCurAt = now
+        if (caseSamplesDirty) flushCaseSamples(c, now)
         val s = cur
         val ed = prefs(c).edit()
         if (s == null) {
@@ -426,24 +509,7 @@ object UsageTracker {
             val dt = now - s.lastBatAt
             // 仅当整段间隔处于单一已知降噪档位（无跨档切换且非未知档）才计入分档分母，杜绝未知/跨档污染
             val pureAncMode = s.ancSegMode in 0..2 && s.ancSegStart <= s.lastBatAt
-            if (l >= 0 && s.lastL >= 0 && (chargeBits and 1) == 0 && (s.lastChargeBits and 1) == 0) {
-                s.disMsL += dt
-                if (pureAncMode) s.disAncMsL[s.ancSegMode] += dt
-                val d = s.lastL - l
-                if (d in 1..20) {
-                    s.dropL += d
-                    if (pureAncMode) s.dropAncL[s.ancSegMode] += d
-                }
-            }
-            if (r >= 0 && s.lastR >= 0 && (chargeBits and 2) == 0 && (s.lastChargeBits and 2) == 0) {
-                s.disMsR += dt
-                if (pureAncMode) s.disAncMsR[s.ancSegMode] += dt
-                val d = s.lastR - r
-                if (d in 1..20) {
-                    s.dropR += d
-                    if (pureAncMode) s.dropAncR[s.ancSegMode] += d
-                }
-            }
+            recordDischargeInterval(s, l, r, chargeBits, dt, pureAncMode)
         }
         trackChargeBits(c, chargeBits, l, r, if (caseLive) caseBat else -1, caseLive, now)
         s.lastL = l
@@ -590,9 +656,25 @@ object UsageTracker {
 
     @Synchronized
     fun ratePerHour(c: Context, left: Boolean, mode: Int): Double {
-        val all = sessions(c)
-        cur?.let { all.add(it) }
-        return computeRatePerHour(all, left, mode)
+        val agg = ensureCompletedAgg(c, System.currentTimeMillis())
+        val sCur = cur
+        val ms: Long
+        val drop: Int
+        if (mode in 0..2) {
+            ms = (if (left) agg.disAncMsL[mode] else agg.disAncMsR[mode]) +
+                (if (sCur != null) (if (left) sCur.disAncMsL[mode] else sCur.disAncMsR[mode]) else 0L)
+            drop = (if (left) agg.dropAncL[mode] else agg.dropAncR[mode]) +
+                (if (sCur != null) (if (left) sCur.dropAncL[mode] else sCur.dropAncR[mode]) else 0)
+            if (drop < 3 || ms < 20 * 60 * 1000L) return -1.0
+        } else {
+            ms = (if (left) agg.disMsL else agg.disMsR) +
+                (if (sCur != null) (if (left) sCur.disMsL else sCur.disMsR) else 0L)
+            drop = (if (left) agg.dropL else agg.dropR) +
+                (if (sCur != null) (if (left) sCur.dropL else sCur.dropR) else 0)
+            if (drop < 2 || ms < 15 * 60 * 1000L) return -1.0
+        }
+        val rate = drop * 3600000.0 / ms
+        return if (rate > 0.5 && rate < 60.0) rate else -1.0
     }
 
     @Synchronized
@@ -737,6 +819,8 @@ object UsageTracker {
         cachedSessions = mutableListOf()
         cachedCharges = mutableListOf()
         cachedCaseSamples = mutableListOf()
+        caseSamplesDirty = false
+        invalidateCompletedAgg()
         prefs(c).edit()
             .remove("usageSessions")
             .remove("usageCharges")
