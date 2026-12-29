@@ -1,50 +1,104 @@
 package com.asny374.twsair3pro.bluetooth
 
+import java.util.concurrent.ConcurrentHashMap
+
 /**
- * 纯函数 / 可单测的操作身份守卫与多指令刷新确认跟踪器（条目 6、7）：
- * - 每次操作分配唯一 opId，确保迟到的旧失败回调绝不会误杀同 key 的新重试并错误回滚；
- * - 刷新操作必须收到所有必需指令的真实响应（isResp == true 且 status == 0），拒绝自发通知冒充确认，
- *   且任意子项失败/超时均明确报部分或全部失败，绝不“任一帧到即全成功”。
+ * 只接受本轮查询的真实响应。核心项必须全部成功，扩展项明确区分设备拒绝、未返回和本地写出失败。
  */
 internal class RefreshTracker(
     val requiredTokens: Set<Int>,
-    val startedAt: Long
+    // 已写完的整批指令可以传入统一时间。逐帧发送时省略，逐个调用 onWritten。
+    private val startedAt: Long? = null,
+    val optionalTokens: Set<Int> = emptySet()
 ) {
     sealed class Outcome {
         object Complete : Outcome()
-        data class Incomplete(val received: Set<Int>, val missing: Set<Int>, val failedWrites: Set<Int>) : Outcome()
+        data class ExtensionsMissing(
+            val rejected: Set<Int>,
+            val unanswered: Set<Int>,
+            val failedWrites: Set<Int>
+        ) : Outcome()
+        data class Incomplete(
+            val received: Set<Int>,
+            val missing: Set<Int>,
+            val failedWrites: Set<Int>,
+            val rejected: Set<Int>
+        ) : Outcome()
     }
 
+    val tokens = requiredTokens + optionalTokens
+    private val writtenAt = ConcurrentHashMap<Int, Long>()
     private val received = LinkedHashSet<Int>()
+    private val rejected = LinkedHashSet<Int>()
     private val failedWrites = LinkedHashSet<Int>()
+    private var extensionsDeadline: Long? = null
+
+    val writesFinished: Boolean get() = extensionsDeadline != null
+
+    /** 单写线程逐帧标记，避免上一轮响应在排队期间冒充本次读回。 */
+    fun onWritten(token: Int, at: Long) {
+        writtenAt[token] = at
+    }
+
+    fun onWritesFinished(elapsedMs: Long) {
+        // 扩展项沿用版本查询 1.5s 的无响应窗口。核心项保留完整读回超时。
+        extensionsDeadline = elapsedMs + 1_500L
+    }
+
+    /** null 保留已有超时，0 立即结算。后续响应不能延长扩展项等待窗口。 */
+    fun settleDelayMs(elapsedMs: Long): Long? {
+        val deadline = extensionsDeadline ?: return null
+        if (tokens.all { it in received || it in rejected || it in failedWrites }) return 0L
+        return if (coreReady()) (deadline - elapsedMs).coerceAtLeast(0L) else null
+    }
 
     fun markWriteFailed(token: Int) {
-        if (token in requiredTokens) failedWrites.add(token)
+        if (token !in tokens) return
+        received.remove(token)
+        rejected.remove(token)
+        failedWrites.add(token)
     }
 
-    /** 仅接受发包之后的真实查询响应（isResp == true 且 status == 0），拒绝自发通知冒充确认。 */
     fun onResponse(cmd: Int, subCmd: Int, isResp: Boolean, status: Int, receivedAt: Long): Boolean {
-        if (!isResp || status != 0 || receivedAt < startedAt) return false
+        if (!isResp) return false
         val token = tokenFor(cmd, subCmd)
-        if (token !in requiredTokens) return false
-        received.add(token)
-        failedWrites.remove(token)
+        if (token !in tokens || token in failedWrites) return false
+        val sentAt = writtenAt[token] ?: startedAt ?: return false
+        if (receivedAt < sentAt) return false
+        if (status == 0) {
+            received.add(token)
+            rejected.remove(token)
+        } else if (token !in received) {
+            rejected.add(token)
+        }
         return isComplete()
     }
 
-    fun isComplete(): Boolean = requiredTokens.isNotEmpty() && received.containsAll(requiredTokens)
+    private fun coreReady(): Boolean = requiredTokens.isNotEmpty() && received.containsAll(requiredTokens)
+
+    fun isComplete(): Boolean = coreReady() && received.containsAll(optionalTokens)
 
     fun evaluateTimeout(): Outcome {
         if (isComplete()) return Outcome.Complete
+        if (coreReady()) {
+            return Outcome.ExtensionsMissing(
+                rejected = rejected.toSet(),
+                unanswered = optionalTokens - received - rejected - failedWrites,
+                failedWrites = failedWrites.toSet()
+            )
+        }
         val missing = requiredTokens - received
         return Outcome.Incomplete(
             received = received.toSet(),
             missing = missing,
-            failedWrites = failedWrites.toSet()
+            failedWrites = failedWrites.intersect(missing),
+            rejected = rejected.intersect(missing)
         )
     }
 
     companion object {
+        fun commandFor(token: Int): Int = if (token == 5615 || token == 5616) 561 else token
+
         fun tokenFor(cmd: Int, subCmd: Int = -1): Int =
             if (cmd == 561 && (subCmd == 5 || subCmd == 6)) 5610 + subCmd else cmd
     }

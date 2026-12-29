@@ -40,6 +40,11 @@ internal class ReconnectBudgetEngine(
     var lastAclDisconnectAt: Long = 0L
         private set
     private var flapDetected: Boolean = false
+    private var settlingMac: String? = null
+
+    fun cancelAclSettle() {
+        settlingMac = null
+    }
 
     private val history = ArrayDeque<Long>()
 
@@ -75,6 +80,7 @@ internal class ReconnectBudgetEngine(
      * 不在原重连尝试之外重复扣减 attempt（杜绝单次抖动双重扣费导致 5 次预算变 3 次）。
      */
     fun onAclDisconnect(now: Long, wasConnectingOrShortLive: Boolean): Boolean {
+        cancelAclSettle()
         val rapidFlap = wasConnectingOrShortLive ||
             (lastAclDisconnectAt > 0L && now - lastAclDisconnectAt < FLAP_WINDOW_MS) ||
             (lastAttemptAt > 0L && now - lastAttemptAt < FLAP_WINDOW_MS)
@@ -92,7 +98,8 @@ internal class ReconnectBudgetEngine(
      * - 1 小时频控超限时直接 Stop；
      * - 首次干净连接可立即发起（0ms），存在历史失败或 ACL 抖动时按 5s->15s->30s->60s->120s 递增退避。
      */
-    fun requestAclConnect(now: Long, background: Boolean): Decision {
+    fun requestAclConnect(now: Long, background: Boolean, mac: String? = null): Decision {
+        cancelAclSettle()
         if (attempt >= MAX_ATTEMPTS) {
             if (!tryReleaseOneAfterCooldown(now)) {
                 if (exhaustedAt == 0L) exhaustedAt = now
@@ -119,6 +126,8 @@ internal class ReconnectBudgetEngine(
         flapDetected = false
         val baseDelay = if (!hadRecentFlap && attempt == 1) 0L else BACKOFF_MS[(attempt - 1).coerceIn(0, BACKOFF_MS.lastIndex)]
         val delayMs = if (background && baseDelay > 0L) maxOf(baseDelay, BG_MIN_DELAY_MS) else baseDelay
+        // 只有首次开盖的短缓冲可以被同一设备接管，长退避不在此列。
+        if (delayMs == 0L) settlingMac = mac
         return Decision.Proceed(attempt = attempt, delayMs = delayMs)
     }
 
@@ -130,8 +139,13 @@ internal class ReconnectBudgetEngine(
     fun requestAutoConnect(
         now: Long,
         allowCooldownRelease: Boolean,
-        deviceOnlineInOs: Boolean = false
+        deviceOnlineInOs: Boolean = false,
+        mac: String? = null
     ): Decision {
+        val reuse = !mac.isNullOrBlank() && mac.equals(settlingMac, ignoreCase = true)
+        cancelAclSettle()
+        // 这次 ACL 首连已计入历史，即使恰好是小时内第 20 次也应允许它完成。
+        if (reuse) return Decision.Proceed(attempt, 0L)
         if (isRateLimitReached(now)) {
             if (exhaustedAt == 0L) exhaustedAt = now
             return Decision.Stop(
@@ -169,6 +183,7 @@ internal class ReconnectBudgetEngine(
         background: Boolean,
         fastFirstRetry: Boolean = false
     ): Decision {
+        cancelAclSettle()
         if (attempt >= MAX_ATTEMPTS) {
             if (exhaustedAt == 0L) exhaustedAt = now
             return Decision.Stop(
@@ -201,6 +216,7 @@ internal class ReconnectBudgetEngine(
      * 但保留 1 小时频控历史（20次/h），确保日常短时听歌反复开合盖不会误耗尽预算或触发 60s 退避。
      */
     fun onStableConnected(now: Long) {
+        cancelAclSettle()
         attempt = 0
         exhaustedAt = 0L
         lastBudgetResetAt = now
@@ -217,6 +233,7 @@ internal class ReconnectBudgetEngine(
     }
 
     fun reset(now: Long, byUser: Boolean): Boolean {
+        cancelAclSettle()
         if (!byUser && attempt > 0 && lastBudgetResetAt > 0L && now - lastBudgetResetAt < RESET_MIN_GAP_MS) {
             return false
         }
@@ -240,6 +257,16 @@ internal class HeartbeatBackoffPolicy {
         const val PROBE_ACK_WINDOW_MS = 5_000L
         val FG_PROBE_BACKOFF_MS = longArrayOf(30_000L, 60_000L, 120_000L)
         val BG_PROBE_BACKOFF_MS = longArrayOf(60_000L, 120_000L, 240_000L)
+
+        fun checkIntervalMs(background: Boolean): Long =
+            if (background) 60_000L else 15_000L
+
+        fun probeIdleThresholdMs(background: Boolean): Long =
+            if (background) 180_000L else 45_000L
+
+        // 空闲阈值可能刚好落在两次检查之间，再为探活回包保留一个窗口。
+        fun rxFreshWindowMs(background: Boolean): Long =
+            probeIdleThresholdMs(background) + checkIntervalMs(background) + PROBE_ACK_WINDOW_MS
     }
 
     sealed class Action {
@@ -274,18 +301,13 @@ internal class HeartbeatBackoffPolicy {
         return Action.MarkUnresponsive(consecutiveProbeFails, backoff)
     }
 
-    /** 回到前台时允许尽快探活一次，避免沿用后台 180s 退避装活。 */
-    fun requestImmediateProbe() {
-        if (probeSentAt == 0L) {
-            nextAllowedProbeAt = 0L
-        }
+    /** 回前台发出的 519 与定时心跳共用一个应答窗口。 */
+    fun requestImmediateProbe(now: Long): Boolean {
+        if (probeSentAt != 0L) return false
+        nextAllowedProbeAt = 0L
+        probeSentAt = now
+        return true
     }
-
-    fun checkIntervalMs(background: Boolean): Long =
-        if (background) 60_000L else 15_000L
-
-    fun probeIdleThresholdMs(background: Boolean): Long =
-        if (background) 180_000L else 45_000L
 
     fun currentBackoffMs(background: Boolean, failCount: Int = consecutiveProbeFails): Long {
         val table = if (background) BG_PROBE_BACKOFF_MS else FG_PROBE_BACKOFF_MS

@@ -49,6 +49,60 @@ class GaiaFrameParserTest {
     }
 
     @Test
+    fun repeatedForcedQueriesKeepTheirOwnVersionAndCancellationIdentity() {
+        val queries = PendingQueries()
+        val key = "3:519:"
+        val first = queries.enqueue(key, 100L, 4, force = false)!!
+        assertNull(queries.enqueue(key, 200L, 4, force = false))
+        val cancelled = queries.enqueue(key, 250L, 4, force = true)!!
+        queries.enqueue(key, 300L, 4, force = true)
+        queries.enqueue(key, 350L, 3, force = true)
+        queries.drop(cancelled)
+        assertNull(queries.takeVersion("2:519:"))
+        assertEquals(first.version, queries.takeVersion(key))
+        assertEquals(4, queries.takeVersion(key))
+        assertEquals(3, queries.takeVersion(key))
+        assertNull(queries.takeVersion(key))
+        queries.enqueue(key, 400L, 4, force = false)
+        queries.enqueue(key, 2_400L, 3, force = false)
+        assertEquals(3, queries.takeVersion(key))
+        queries.clear()
+        assertNull(queries.takeVersion(key))
+    }
+
+    @Test
+    fun v3RepliesToV4QueriesResetOrTriggerRuntimeDowngrade() {
+        val neg = GaiaVersionNegotiator(MemoryStore())
+        val mac = "AA:BB:CC:DD:EE:FF"
+        neg.beginSession(mac, manualPolicy = 0)
+        assertTrue(neg.onHandshakeSuccess(mac, responseFrameVer = 3))
+
+        fun query(cmd: Int, status: Int): Boolean {
+            val sent = neg.versionFor(cmd)
+            val data = if (status == 0) byteArrayOf(0, 81, 75, 90) else byteArrayOf(status.toByte())
+            val raw = buildFrame(3, 0, 27, cmd or 0x8000, data)
+            val frame = GaiaClient.extractFramesDetailed(raw).frames.single()
+            assertTrue(GaiaInboundGate.validate(
+                frame.ver, frame.vendor, frame.cmd, frame.payload, true, neg.allowedInboundVersions(true)
+            ) is GaiaInboundGate.Verdict.Accept)
+            return neg.onQueryResponse(frame.cmd and 0x7FFF, sent, frame.payload[0].toInt() != 0)
+        }
+
+        assertEquals(4, neg.versionFor(519))
+        assertFalse(query(514, 5))
+        assertFalse(query(519, 0)) // v3 成功响应清零
+        assertFalse(query(515, 5))
+        assertFalse(neg.onQueryResponse(519, null, failed = false)) // 未配对的通知不能清零
+        assertFalse(neg.onQueryResponse(514, 3, failed = true))
+        val queuedVersion = neg.versionFor(516)
+        assertTrue(query(519, 5))
+        assertEquals(3, neg.versionFor(519))
+        assertTrue(neg.onQueryResponse(516, queuedVersion, failed = true))
+        assertFalse(query(519, 5)) // v3 重查失败不再循环补查
+        assertFalse(neg.loadProfile(mac).layeredV4Queries)
+    }
+
+    @Test
     fun recoversAfterBadChecksumFakeVendorAndImplausibleLenHeader() {
         val fakeBadVendor = byteArrayOf(0xFF.toByte(), 0x03, 0x00, 0xFF.toByte(), 0x99.toByte(), 0x99.toByte(), 0x00, 0x01)
         // cmd=519 battery claiming len=255 exceeds maxPlausiblePayloadLen(32) -> immediately rejected as fake header
