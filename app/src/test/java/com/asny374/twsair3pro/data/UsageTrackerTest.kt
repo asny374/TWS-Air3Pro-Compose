@@ -5,6 +5,7 @@ import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -52,6 +53,37 @@ class UsageTrackerTest {
             assertFalse(UsageTracker.historyKey("usageLowRemindAt", b) in values)
             assertEquals(ownerKey == null, "usageSessions" in values)
         }
+    }
+
+    @Test
+    fun failedSwitchDoesNotExposePreviousHistoryAsTheTargetDevice() {
+        val a = "AA:BB:CC:DD:EE:01"
+        val b = "AA:BB:CC:DD:EE:02"
+        val values = mutableMapOf<String, Any>("usageDevice" to a, "targetMac" to b, "lastMac" to a)
+        val p = preferences(values)
+        val pageOwner = UsageTracker.statsOwner(p, a.lowercase())
+        assertEquals(a, pageOwner)
+        assertNull(UsageTracker.statsOwner(p, b))
+        assertEquals(a, UsageTracker.statsOwner(p, ""))
+
+        // 握手完成后再切换归属，已打开的 A 页面也不能导出 B 的数据。
+        values["usageDevice"] = b
+        assertEquals(b, UsageTracker.statsOwner(p, b))
+        assertNull(UsageTracker.statsOwner(p, pageOwner!!))
+    }
+
+    @Test
+    fun legacyStatsOnlyFollowKnownOwnerAndNeverThePendingTarget() {
+        val values = mutableMapOf<String, Any>("targetMac" to "BB")
+        val p = preferences(values)
+        assertNull(UsageTracker.statsOwner(p, "BB"))
+        assertEquals("", UsageTracker.statsOwner(p, ""))
+        values["cacheMac"] = "aa"
+        assertEquals("AA", UsageTracker.statsOwner(p, "AA"))
+        assertNull(UsageTracker.statsOwner(p, "BB"))
+        values["lastMac"] = "CC"
+        assertEquals("CC", UsageTracker.statsOwner(p, "CC"))
+        assertNull(UsageTracker.statsOwner(p, "AA"))
     }
 
     @Test

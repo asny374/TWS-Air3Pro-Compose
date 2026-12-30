@@ -45,6 +45,16 @@ object UsageTracker {
     private fun historyKey(c: Context, field: String): String =
         historyKey(field, prefs(c).getString(DEVICE_KEY, null).orEmpty())
 
+    // 连接开始时界面已经显示新设备，统计归属却要等握手成功才切换。
+    // 冷启动还没有界面地址时，仍可离线查看上次设备的记录。
+    internal fun statsOwner(p: SharedPreferences, displayedMac: String): String? {
+        val owner = p.getString(DEVICE_KEY, null).orEmpty()
+            .ifBlank { p.getString("lastMac", null).orEmpty() }
+            .ifBlank { p.getString("cacheMac", null).orEmpty() }
+            .trim().uppercase(Locale.US)
+        return owner.takeIf { displayedMac.isBlank() || it.equals(displayedMac.trim(), ignoreCase = true) }
+    }
+
     private val baselineKeys = buildList {
         add(BASELINE_END)
         add("usagePendingChargeFrom")
@@ -786,6 +796,26 @@ object UsageTracker {
         }
     }
 
+    internal data class StatsSnapshot(
+        val owner: String,
+        val summary: Summary,
+        val current: Session?,
+        val sessions: List<Session>,
+        val charges: List<Charge>,
+        val caseSamples: List<LongArray>,
+        val predictedMinutes: Int
+    )
+
+    /** 在与 selectDevice 相同的锁内校验归属并读取各项数据，避免一页混入两台设备。 */
+    @Synchronized
+    internal fun statsForDevice(c: Context, mac: String, left: Int, right: Int, mode: Int): StatsSnapshot? {
+        val owner = statsOwner(prefs(c), mac) ?: return null
+        return StatsSnapshot(
+            owner, summary(c), current(c), sessions(c), charges(c), caseSamples(c),
+            predictMinutes(c, left, right, mode)
+        )
+    }
+
     @Synchronized
     fun summary(c: Context): Summary {
         ensureLoaded(c)
@@ -919,7 +949,9 @@ object UsageTracker {
         } else s
 
     @Synchronized
-    fun exportCsv(c: Context): String {
+    fun exportCsv(c: Context, expectedOwner: String): String? {
+        // 用户点击时可能已切换设备，不能用新设备的内容替换当前页面的导出。
+        if (statsOwner(prefs(c), expectedOwner) != expectedOwner) return null
         ensureLoaded(c)
         val now = System.currentTimeMillis()
         val f = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
