@@ -101,9 +101,14 @@ jobs:
           name: tws-air3pro-release-signed-apk
           path: app/build/outputs/apk/release/app-release.apk
 
+      - name: Prepare Canonical Release APK Name
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/TWS-Air3Pro-Compose-${GITHUB_REF_NAME}-release.apk"
+
       - name: Publish GitHub Release (on v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/release/app-release.apk
+          files: app/build/outputs/apk/release/TWS-Air3Pro-Compose-${{ github.ref_name }}-release.apk
           generate_release_notes: true

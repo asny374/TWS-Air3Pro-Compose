@@ -55,6 +55,8 @@ internal class GaiaVersionNegotiator(private val store: Store) {
     companion object {
         const val V4_REJECT_THRESHOLD = 2
         const val DOWNGRADE_TTL_MS = 7L * 24 * 3600_000L
+        /** 握手降级 v3 的重探周期（与查询分层降级一致采用 7 天，避免纯 v3 耳机频繁等 2.5s 超时，同时防止偶发超时永久锁死）。 */
+        const val HANDSHAKE_DOWNGRADE_TTL_MS = DOWNGRADE_TTL_MS
     }
 
     data class Profile(
@@ -77,25 +79,36 @@ internal class GaiaVersionNegotiator(private val store: Store) {
         private set
     @Volatile var sessionManualPolicy: Int = 0
         private set
+    private var sessionStartedAt: Long = 0L
 
     private fun normMac(mac: String): String = mac.trim().uppercase(Locale.US)
     private fun hsKey(mac: String): String = "protoHsVer_${normMac(mac)}"
+    private fun hsAtKey(mac: String): String = "protoHsVerAt_${normMac(mac)}"
     private fun layeredKey(mac: String): String = "protoLayered_${normMac(mac)}"
     private fun layeredAtKey(mac: String): String = "protoLayeredAt_${normMac(mac)}"
 
-    fun loadProfile(mac: String, now: Long = System.currentTimeMillis()): Profile {
+    fun loadProfile(mac: String, now: Long = System.currentTimeMillis(), manualPolicy: Int = 0): Profile {
         val m = normMac(mac)
         if (m.isEmpty()) return Profile(handshakeVer = 4, layeredV4Queries = true)
         val savedHs = store.getInt(hsKey(m), -1)
+        val hsDowngradedAt = store.getLong(hsAtKey(m), 0L)
         val savedLayered = store.getInt(layeredKey(m), -1)
         val downgradedAt = store.getLong(layeredAtKey(m), 0L)
-        val hs = if (savedHs == 3 || savedHs == 4) savedHs else 4
+        val hs = when (savedHs) {
+            3 -> {
+                // 2.2：手动强制 v3 策略不受 TTL 重探影响；否则无时间戳旧记录或超过 7 天 TTL 后自动重探 v4 一次
+                val expired = hsDowngradedAt <= 0L || now - hsDowngradedAt >= HANDSHAKE_DOWNGRADE_TTL_MS
+                if (manualPolicy == 1 || !expired) 3 else 4
+            }
+            4 -> 4
+            else -> 4
+        }
         val layered = when (savedLayered) {
             0 -> {
-                // 降级记录超过 TTL 后自动放开重探，避免一次偶发异常导致永久棘轮降级
-                if (hs == 4 && downgradedAt > 0L && now - downgradedAt >= DOWNGRADE_TTL_MS) true else false
+                // 降级记录超过 TTL（或跟随握手重探恢复 v4）后放开重探，避免一次偶发异常导致永久棘轮降级
+                if (hs == 4 && (downgradedAt <= 0L || now - downgradedAt >= DOWNGRADE_TTL_MS)) true else false
             }
-            1 -> true
+            1 -> hs == 4
             else -> hs == 4
         }
         return Profile(handshakeVer = hs, layeredV4Queries = layered)
@@ -106,9 +119,10 @@ internal class GaiaVersionNegotiator(private val store: Store) {
     fun beginSession(mac: String, manualPolicy: Int, now: Long = System.currentTimeMillis()): Int {
         activeMac = normMac(mac)
         sessionManualPolicy = manualPolicy
+        sessionStartedAt = now
         triedHandshakeVers.clear()
         consecutiveV4Rejects = 0
-        val profile = loadProfile(activeMac, now)
+        val profile = loadProfile(activeMac, now, manualPolicy)
         activeHandshakeVer = profile.handshakeVer
         activeLayeredQueries = if (sessionManualPolicy == 1) false else profile.layeredV4Queries
         triedHandshakeVers.add(activeHandshakeVer)
@@ -119,9 +133,15 @@ internal class GaiaVersionNegotiator(private val store: Store) {
      * 握手成功：按 MAC 保存协商确认的发包版本与分层标志。
      * 实机协议特征（iQOO TWS Air3 Pro）：手机以 v4 发 768 握手时，耳机正常接受并以 v3 帧头回包（FF 03 ... 83 00 00 03 ...），
      * 属于合法的协议向下协商，必须放行并保留本次成功的发包版本（activeHandshakeVer）。
+     * 2.2：降级至 v3 成功时记录降级时间戳（7 天后自动重探 v4）；v4 成功时清除降级记录。
      */
     @Synchronized
-    fun onHandshakeSuccess(mac: String, responseFrameVer: Int, manualPolicy: Int = sessionManualPolicy): Boolean {
+    fun onHandshakeSuccess(
+        mac: String,
+        responseFrameVer: Int,
+        manualPolicy: Int = sessionManualPolicy,
+        now: Long = sessionStartedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+    ): Boolean {
         if (responseFrameVer != 3 && responseFrameVer != 4) return false
         val accepted = responseFrameVer in triedHandshakeVers ||
             (responseFrameVer == 3 && 4 in triedHandshakeVers)
@@ -132,6 +152,11 @@ internal class GaiaVersionNegotiator(private val store: Store) {
         activeLayeredQueries = if (sessionManualPolicy == 1 || confirmedSendVer == 3) false else activeLayeredQueries
         if (m.isNotEmpty()) {
             store.putInt(hsKey(m), confirmedSendVer)
+            if (confirmedSendVer == 3) {
+                store.putLong(hsAtKey(m), now)
+            } else {
+                store.remove(hsAtKey(m))
+            }
             store.putInt(layeredKey(m), if (activeLayeredQueries) 1 else 0)
             if (activeLayeredQueries) store.remove(layeredAtKey(m))
         }
@@ -195,6 +220,7 @@ internal class GaiaVersionNegotiator(private val store: Store) {
         val m = normMac(mac.ifEmpty { activeMac })
         if (m.isEmpty()) return
         store.remove(hsKey(m))
+        store.remove(hsAtKey(m))
         store.remove(layeredKey(m))
         store.remove(layeredAtKey(m))
     }

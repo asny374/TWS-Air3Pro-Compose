@@ -67,6 +67,7 @@ object UsageTracker {
     private fun SharedPreferences.Editor.clearCurrentSession() =
         remove("usageCur").remove("usageCurSeen").remove("usageCurSegStart")
             .remove("usageCurAncMode").remove("usageCurAncStart")
+            .remove("usageCurStandby").remove("usageCurStandbyReason")
 
     internal fun migrateLegacyHistory(p: SharedPreferences, ed: SharedPreferences.Editor) {
         // 删除配对后可能已无旧设备地址。保留无归属的原始记录，不能将其算到新耳机名下。
@@ -233,6 +234,8 @@ object UsageTracker {
                 closeAncSeg(now)
                 s.inStandby = true
                 s.standbyReason = reason.ifBlank { "待机中" }
+                s.segStart = now
+                s.ancSegStart = 0L
                 s.lastBatAt = 0L
                 saveCur(c, force = true)
             } else if (reason.isNotBlank() && s.standbyReason != reason) {
@@ -332,6 +335,10 @@ object UsageTracker {
         for (i in 0..2) append(',').append(s.disAncMsL[i])
         for (i in 0..2) append(',').append(s.disAncMsR[i])
         append(',').append(s.eCaseAt)
+        append(',').append(if (s.inStandby) 1 else 0)
+            .append(',').append(s.segStart)
+            .append(',').append(s.ancSegStart)
+            .append(',').append(s.ancSegMode)
     }
 
     internal fun dec(line: String): Session? = try {
@@ -356,7 +363,11 @@ object UsageTracker {
             reason = if (p.size > 22) p[22] else "",
             disAncMsL = if (p.size >= 29) longArrayOf(p[23].toLong(), p[24].toLong(), p[25].toLong()) else LongArray(3),
             disAncMsR = if (p.size >= 29) longArrayOf(p[26].toLong(), p[27].toLong(), p[28].toLong()) else LongArray(3),
-            eCaseAt = if (p.size >= 30) p[29].trim().toLongOrNull() ?: 0L else 0L
+            eCaseAt = if (p.size >= 30) p[29].trim().toLongOrNull() ?: 0L else 0L,
+            inStandby = if (p.size >= 31) p[30].trim() == "1" else false,
+            segStart = if (p.size >= 32) p[31].trim().toLongOrNull() ?: 0L else 0L,
+            ancSegStart = if (p.size >= 33) p[32].trim().toLongOrNull() ?: 0L else 0L,
+            ancSegMode = if (p.size >= 34) p[33].trim().toIntOrNull() ?: -1 else -1
         )
     } catch (_: Exception) {
         null
@@ -493,8 +504,40 @@ object UsageTracker {
             .putLong("usageCurSegStart", s.segStart)
             .putInt("usageCurAncMode", s.ancSegMode)
             .putLong("usageCurAncStart", s.ancSegStart)
+            .putBoolean("usageCurStandby", s.inStandby)
+            .putString("usageCurStandbyReason", s.standbyReason)
             .putLong("usageCurSeen", now)
             .apply()
+    }
+
+    /**
+     * 进程被杀后恢复未收尾会话（纯函数可单测，严格幂等）：
+     * - 若被杀前处于待机态（盒内充电/离耳），待机前有效段已在 onStandbyChanged 结清，绝不把待机时长再计入 activeMs/ancMs；
+     * - 若非待机态，只结算到 usageCurSeen；
+     * - 恢复后立即清掉 usageCur 系列键，重复调用不会二次累加。
+     */
+    internal fun recoverPersistedSession(p: SharedPreferences, ed: SharedPreferences.Editor): Session? {
+        val raw = p.getString("usageCur", "").orEmpty()
+        if (raw.isEmpty()) return null
+        val s = dec(raw)
+        ed.clearCurrentSession()
+        if (s == null) return null
+        val seen = p.getLong("usageCurSeen", s.start)
+        val segStart = p.getLong("usageCurSegStart", if (s.segStart > 0L) s.segStart else s.start)
+        val ancMode = p.getInt("usageCurAncMode", s.ancSegMode)
+        val ancStart = p.getLong("usageCurAncStart", s.ancSegStart)
+        val wasStandby = p.getBoolean("usageCurStandby", s.inStandby)
+        s.end = maxOf(s.start, seen)
+        if (!wasStandby) {
+            s.activeMs += (s.end - maxOf(s.start, segStart)).coerceAtLeast(0L)
+            if (ancMode in 0..2 && ancStart > 0L) {
+                s.ancMs[ancMode] += (s.end - maxOf(s.start, ancStart)).coerceAtLeast(0L)
+            }
+        }
+        s.inStandby = false
+        s.standbyReason = ""
+        s.reason = "进程重启收尾"
+        return s
     }
 
     @Synchronized
@@ -502,27 +545,13 @@ object UsageTracker {
         if (curLoaded) return
         curLoaded = true
         val p = prefs(c)
-        val raw = p.getString("usageCur", "").orEmpty()
-        if (raw.isEmpty()) return
-        val s = dec(raw)
-        if (s == null) {
-            p.edit().remove("usageCur").apply()
-            return
-        }
-        val seen = p.getLong("usageCurSeen", s.start)
-        val segStart = p.getLong("usageCurSegStart", s.start)
-        val ancMode = p.getInt("usageCurAncMode", -1)
-        val ancStart = p.getLong("usageCurAncStart", 0L)
-        s.end = maxOf(s.start, seen)
-        s.activeMs += (s.end - maxOf(s.start, segStart)).coerceAtLeast(0L)
-        if (ancMode in 0..2 && ancStart > 0L) {
-            s.ancMs[ancMode] += (s.end - maxOf(s.start, ancStart)).coerceAtLeast(0L)
-        }
-        s.reason = "进程重启收尾"
+        val ed = p.edit()
+        val s = recoverPersistedSession(p, ed)
+        ed.apply()
+        if (s == null) return
         val list = sessions(c)
         list.add(s)
         saveSessions(c, list, completed = s)
-        p.edit().clearCurrentSession().apply()
     }
 
     // 关闭记录或切换设备后，旧历史仍可查看，但不允许再次合并或据此推断充电。

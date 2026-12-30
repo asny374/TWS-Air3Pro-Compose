@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -49,7 +50,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.regex.Pattern
 
@@ -325,7 +325,6 @@ class GaiaClient private constructor(context: Context) {
 
     private data class OutFrame(
         val gen: Int,
-        val out: OutputStream,
         val frame: ByteArray,
         val vendor: Int,
         val cmd: Int,
@@ -335,10 +334,37 @@ class GaiaClient private constructor(context: Context) {
         @Volatile var cancelled: Boolean = false
     )
 
-    private val writeQueue = LinkedBlockingQueue<OutFrame>(64)
-    @Volatile private var writerThread: Thread? = null
+    private val writeDispatcher: GaiaWriteDispatcher<OutFrame> = GaiaWriteDispatcher(
+        capacity = 64,
+        writeTimeoutMs = 5_000L,
+        currentGen = { reconnectGen.get() },
+        currentOut = { out },
+        onWrittenSuccess = { f ->
+            if (!f.cancelled) {
+                f.onWritten?.invoke(true, null)
+            }
+            if (logEnabled && devMode()) {
+                log("→ v${f.ver} vendor=${f.vendor} cmd=${f.cmd} (${describe(f.cmd)}) ${hex(f.frame)}")
+            }
+        },
+        onFrameDrop = { f, reason -> notifyFrameDrop(f, reason) },
+        onWriteException = { f, e ->
+            f.query?.let(pendingQuery::drop)
+            val reason = "发送失败：${classify(e)}"
+            log("发送失败 cmd=${f.cmd} ${e.message}")
+            if (!f.cancelled) {
+                f.onWritten?.invoke(false, reason)
+                _sendFailures.tryEmit(GaiaSendFailure(f.cmd, f.gen, reason))
+            }
+            onLinkDead(reason, f.gen)
+        },
+        onStall = { stalledGen, reason ->
+            log("独立写看门狗触发：$reason")
+            closeQuiet(socket)
+            onLinkDead(reason, stalledGen)
+        }
+    )
     @Volatile private var readerThread: Thread? = null
-    @Volatile private var writeInProgressSince = 0L
     @Volatile private var connectTimeoutGen = -1
 
     private val budgetEngine = ReconnectBudgetEngine(
@@ -581,7 +607,9 @@ class GaiaClient private constructor(context: Context) {
                 lastRxAt = s.lastRxAt,
                 ancConfirmedAt = s.ancConfirmedAt
             )
-            if (shouldSync && now - lastWakeSyncAt >= 1_500L) {
+            // 解锁（USER_PRESENT）若锁屏亮屏触发的那次同步尚未收到回包，允许立即补发一次，确保桌面秒刷最新状态
+            val allowUnlockRetry = source == Intent.ACTION_USER_PRESENT && s.lastRxAt < lastWakeSyncAt
+            if (shouldSync && (now - lastWakeSyncAt >= 1_500L || allowUnlockRetry)) {
                 lastWakeSyncAt = now
                 log("亮屏/解锁即时同步状态（$source）")
                 sendForce(519)
@@ -1283,7 +1311,7 @@ class GaiaClient private constructor(context: Context) {
         }
     }
 
-    /** 自适应退避心跳（条目 2 + 后台自动省电）：息屏/耳机待机/系统省电自动进入深度退避（120s检查/360s探活），亮屏即时恢复。 */
+    /** 自适应退避心跳（条目 2 + 1.2 防长假活）：深度省电档空闲 180s 探活、≤6 分钟判死；超新鲜度窗口自动降级 linkAlive。 */
     private fun startHeartbeat(gen: Int, resetFails: Boolean = true) {
         heartbeatJob?.cancel()
         if (resetFails) heartbeatPolicy.onValidRx()
@@ -1292,10 +1320,11 @@ class GaiaClient private constructor(context: Context) {
                 val background = !appForeground || !screenOn()
                 val deepPowerSave = currentPowerDecision().heartbeatDeepSleep
                 val now = System.currentTimeMillis()
-                if (writeInProgressSince > 0L && now - writeInProgressSince > 10_000L) {
-                    log("发送阻塞超过10s，判定链路卡死")
-                    onLinkDead("发送阻塞超时", gen)
-                    return@launch
+                // 1.2：超过新鲜度窗口仍无收包时先降级 linkAlive，避免小部件/首页在判死前长时间假活显示实时态
+                if (st.linkAlive && !st.isRxFresh(now, background, deepPowerSave)) {
+                    _state.update { it.copy(linkAlive = false) }
+                    syncUsageStandby(_state.value)
+                    notifyWidget(immediate = true)
                 }
                 val action = synchronized(this@GaiaClient) {
                     if (!isActive || gen != reconnectGen.get()) return@launch
@@ -1591,11 +1620,7 @@ class GaiaClient private constructor(context: Context) {
         val c2 = closeQuiet(connectingSocket)
         connectingSocket = null
         out = null
-        val dropped = ArrayList<OutFrame>()
-        writeQueue.drainTo(dropped)
-        for (f in dropped) {
-            notifyFrameDrop(f, "连接已关闭，帧未写出")
-        }
+        writeDispatcher.drainAndReset("连接已关闭，帧未写出")
         pendingQuery.clear()
         return c1 && c2
     }
@@ -1818,58 +1843,6 @@ class GaiaClient private constructor(context: Context) {
         }
     }
 
-    private fun ensureWriter() {
-        val t = writerThread
-        if (t != null && t.isAlive) return
-        synchronized(this) {
-            val t2 = writerThread
-            if (t2 != null && t2.isAlive) return
-            writerThread = Thread({
-                while (true) {
-                    val f = try {
-                        writeQueue.take()
-                    } catch (_: InterruptedException) {
-                        continue
-                    }
-                    if (f.cancelled) {
-                        f.query?.let(pendingQuery::drop)
-                        continue
-                    }
-                    if (f.gen != reconnectGen.get() || f.out !== out) {
-                        notifyFrameDrop(f, "连接状态已变更，帧被丢弃")
-                        continue
-                    }
-                    writeInProgressSince = System.currentTimeMillis()
-                    try {
-                        f.out.write(f.frame)
-                        f.out.flush()
-                    } catch (e: Exception) {
-                        writeInProgressSince = 0L
-                        f.query?.let(pendingQuery::drop)
-                        val reason = "发送失败：${classify(e)}"
-                        log("发送失败 cmd=${f.cmd} ${e.message}")
-                        if (!f.cancelled) {
-                            f.onWritten?.invoke(false, reason)
-                            _sendFailures.tryEmit(GaiaSendFailure(f.cmd, f.gen, reason))
-                        }
-                        onLinkDead(reason, f.gen)
-                        continue
-                    }
-                    writeInProgressSince = 0L
-                    if (!f.cancelled) {
-                        f.onWritten?.invoke(true, null)
-                    }
-                    if (logEnabled && devMode()) {
-                        log("→ v${f.ver} vendor=${f.vendor} cmd=${f.cmd} (${describe(f.cmd)}) ${hex(f.frame)}")
-                    }
-                }
-            }, "gaia-writer").apply {
-                isDaemon = true
-                start()
-            }
-        }
-    }
-
     private fun isHandshakePhaseAllowed(vendor: Int, cmd: Int): Boolean {
         if (cmd == 768) return true
         if (vendor == 27 && cmd in QUERY_CMDS) return true
@@ -1908,7 +1881,7 @@ class GaiaClient private constructor(context: Context) {
         onFlushed: (() -> Unit)? = null
     ): Result<Unit> {
         val deferred = CompletableDeferred<Result<Unit>>()
-        val (status, outFrame) = sendInternal(vendor, cmd, payload, forceQuery, expectedGen) { ok, err ->
+        val (status, entry) = sendInternal(vendor, cmd, payload, forceQuery, expectedGen) { ok, err ->
             if (!deferred.isCompleted) {
                 val result = if (ok) {
                     runCatching<Unit> { onFlushed?.invoke() }
@@ -1921,12 +1894,13 @@ class GaiaClient private constructor(context: Context) {
         return when (status) {
             EnqueueStatus.DEDUPED -> Result.success(Unit)
             EnqueueStatus.FAILED -> Result.failure(
-                IllegalStateException(if (!st.usable) "未连接或链路无响应，未发送" else "发送队列忙或被拒绝")
+                IllegalStateException(if (!st.usable) "未连接或链路无响应，未发送" else "发送队列忙或链路已卡死")
             )
             EnqueueStatus.ENQUEUED -> {
                 fun cancelWrite() {
-                    outFrame?.cancelled = true
-                    outFrame?.query?.let(pendingQuery::drop)
+                    entry?.cancelled = true
+                    entry?.meta?.cancelled = true
+                    entry?.meta?.query?.let(pendingQuery::drop)
                 }
                 val res = try {
                     withTimeoutOrNull(timeoutMs) { deferred.await() }
@@ -1967,58 +1941,103 @@ class GaiaClient private constructor(context: Context) {
         return sendAwaitWrite(27, cmd, p, forceQuery = true)
     }
 
-    /** 小部件发起的降噪切换（条目 6）：不乐观伪造当前模式，必须等待写出与 560 读回确认，失败给出明确提示。 */
+    /** 小部件发起的降噪切换（条目 6 + 实时响应）：支持 goAsync 挂起等待，直接订阅 StateFlow 零轮询延迟确认。 */
     fun requestWidgetAncSwitch(mode: Int) {
         if (mode !in 0..2) return
-        val cur = st
-        if (!cur.usable) return
-        val level = if (cur.ancLevel == 1 || cur.ancLevel == 4) cur.ancLevel else 4
-        val prevConfirmedAt = cur.ancConfirmedAt
-        val gen = reconnectGen.get()
         widgetAncJob?.cancel()
-        _state.update { it.copy(widgetAncHint = "切换中…") }
-        notifyWidget(immediate = true)
-        widgetAncJob = scope.launch {
-            val writeRes = sendAwaitWrite(27, 304, byteArrayOf(mode.toByte(), level.toByte(), 0), forceQuery = false)
-            if (writeRes.isFailure) {
+        widgetAncJob = scope.launch { executeWidgetAncSwitch(mode) }
+    }
+
+    suspend fun requestWidgetAncSwitchAwait(mode: Int) {
+        if (mode !in 0..2) return
+        widgetAncJob?.cancel()
+        val job = scope.launch { executeWidgetAncSwitch(mode) }
+        widgetAncJob = job
+        job.join()
+    }
+
+    private suspend fun executeWidgetAncSwitch(mode: Int) {
+        val gen = reconnectGen.get()
+        // 若连接存在但刚进入 stale/无响应态，先立刻发 519 唤醒探测一次，避免点击无反应
+        if (st.connected && st.handshakeOk && !st.linkAlive) {
+            _state.update { it.copy(widgetAncHint = "同步中…") }
+            notifyWidget(immediate = true)
+            sendForce(519)
+            val recovered = withTimeoutOrNull(1_200L) {
+                state.first { it.usable || !it.connected || gen != reconnectGen.get() }
+            }
+            if (recovered == null || !recovered.usable || gen != reconnectGen.get()) {
                 if (gen == reconnectGen.get()) {
-                    _state.update { it.copy(widgetAncHint = "切换失败") }
+                    _state.update { it.copy(widgetAncHint = "链路无响应") }
                     notifyWidget(immediate = true)
-                    delay(2500L)
-                    if (gen == reconnectGen.get() && st.widgetAncHint == "切换失败") {
+                    delay(2_000L)
+                    if (gen == reconnectGen.get() && st.widgetAncHint == "链路无响应") {
                         _state.update { it.copy(widgetAncHint = "") }
                         notifyWidget(immediate = true)
                     }
                 }
-                return@launch
+                return
             }
-            var probed = false
-            val deadline = System.currentTimeMillis() + 3000L
-            while (System.currentTimeMillis() < deadline && gen == reconnectGen.get() && usable()) {
-                val nowSt = st
-                val confirmed = nowSt.ancConfirmedAt > prevConfirmedAt &&
-                    nowSt.noiseMode == mode &&
-                    (mode != 0 || nowSt.ancLevel == level)
-                if (confirmed) {
-                    _state.update { it.copy(widgetAncHint = "") }
-                    notifyWidget(immediate = true)
-                    return@launch
-                }
-                if (!probed && deadline - System.currentTimeMillis() <= 2100L) {
-                    probed = true
-                    sendForce(560)
-                }
-                delay(150L)
-            }
+        }
+        val cur = st
+        if (!cur.usable) return
+        val level = if (cur.ancLevel == 1 || cur.ancLevel == 4) cur.ancLevel else 4
+        val prevConfirmedAt = cur.ancConfirmedAt
+        _state.update { it.copy(widgetAncHint = "切换中…") }
+        notifyWidget(immediate = true)
+
+        val writeRes = sendAwaitWrite(27, 304, byteArrayOf(mode.toByte(), level.toByte(), 0), forceQuery = false)
+        if (writeRes.isFailure) {
             if (gen == reconnectGen.get()) {
-                if (usable()) sendForce(560)
                 _state.update { it.copy(widgetAncHint = "切换失败") }
                 notifyWidget(immediate = true)
-                delay(2500L)
+                delay(2_500L)
                 if (gen == reconnectGen.get() && st.widgetAncHint == "切换失败") {
                     _state.update { it.copy(widgetAncHint = "") }
                     notifyWidget(immediate = true)
                 }
+            }
+            return
+        }
+
+        // 兜底补查 560（若 304 ACK 未在 600ms 内带回 560）
+        val fallbackProbe = scope.launch {
+            delay(600L)
+            if (gen == reconnectGen.get() && usable()) sendForce(560)
+        }
+        val confirmedState = try {
+            withTimeoutOrNull(2_800L) {
+                state.first { s ->
+                    gen != reconnectGen.get() || !s.usable ||
+                        (s.ancConfirmedAt > prevConfirmedAt &&
+                            s.noiseMode == mode &&
+                            (mode != 0 || s.ancLevel == level))
+                }
+            }
+        } finally {
+            fallbackProbe.cancel()
+        }
+
+        val ok = confirmedState != null &&
+            gen == reconnectGen.get() &&
+            confirmedState.usable &&
+            confirmedState.ancConfirmedAt > prevConfirmedAt &&
+            confirmedState.noiseMode == mode &&
+            (mode != 0 || confirmedState.ancLevel == level)
+
+        if (ok) {
+            _state.update { it.copy(widgetAncHint = "") }
+            notifyWidget(immediate = true)
+            return
+        }
+        if (gen == reconnectGen.get()) {
+            if (usable()) sendForce(560)
+            _state.update { it.copy(widgetAncHint = "切换失败") }
+            notifyWidget(immediate = true)
+            delay(2_500L)
+            if (gen == reconnectGen.get() && st.widgetAncHint == "切换失败") {
+                _state.update { it.copy(widgetAncHint = "") }
+                notifyWidget(immediate = true)
             }
         }
     }
@@ -2032,7 +2051,7 @@ class GaiaClient private constructor(context: Context) {
         forceQuery: Boolean,
         expectedGen: Int? = null,
         onWritten: ((Boolean, String?) -> Unit)?
-    ): Pair<EnqueueStatus, OutFrame?> {
+    ): Pair<EnqueueStatus, GaiaWriteDispatcher.Entry<OutFrame>?> {
         if (payload.size > 255) {
             log("payload 超过255拒绝发送 cmd=$cmd")
             return EnqueueStatus.FAILED to null
@@ -2040,6 +2059,11 @@ class GaiaClient private constructor(context: Context) {
         val gen = reconnectGen.get()
         // 在持锁取出输出流时再次核对连接，防止停铃或刷新指令发给刚切换的耳机。
         if (expectedGen != null && expectedGen != gen) return EnqueueStatus.FAILED to null
+        if (writeDispatcher.isStalled(gen)) {
+            log("链路已判发送卡死，立即拒绝 cmd=$cmd")
+            _sendFailures.tryEmit(GaiaSendFailure(cmd, gen, "链路已判定卡死"))
+            return EnqueueStatus.FAILED to null
+        }
         val o = out
         if (o == null || (!st.connected && !st.connecting)) {
             log("未连接，丢弃 cmd=$cmd")
@@ -2073,16 +2097,16 @@ class GaiaClient private constructor(context: Context) {
             write(cmd and 0xFF)
             write(payload)
         }.toByteArray()
-        ensureWriter()
-        val outFrame = OutFrame(gen, o, f, vendor, cmd, ver, query, onWritten)
-        if (!writeQueue.offer(outFrame)) {
+        val outFrame = OutFrame(gen, f, vendor, cmd, ver, query, onWritten)
+        val entry = writeDispatcher.offer(gen, o, f, outFrame)
+        if (entry == null) {
             if (query != null) pendingQuery.drop(query)
-            log("发送队列满（写阻塞？），丢弃 cmd=$cmd")
-            _sendFailures.tryEmit(GaiaSendFailure(cmd, gen, "发送队列满"))
+            log("发送队列满或已卡死，丢弃 cmd=$cmd")
+            _sendFailures.tryEmit(GaiaSendFailure(cmd, gen, "发送队列满或已卡死"))
             return EnqueueStatus.FAILED to null
         }
         if (query != null) watchTimeout(cmd, sentAt, gen)
-        return EnqueueStatus.ENQUEUED to outFrame
+        return EnqueueStatus.ENQUEUED to entry
     }
 
     private fun watchTimeout(cmd: Int, sentAt: Long, gen: Int) {
@@ -2269,7 +2293,7 @@ class GaiaClient private constructor(context: Context) {
                         }
                     }
                 } else {
-                    if (!versionNegotiator.onHandshakeSuccess(targetMac, ver)) {
+                    if (!versionNegotiator.onHandshakeSuccess(targetMac, ver, now = now)) {
                         log("忽略与当前握手尝试不匹配的迟到 768 响应 v$ver")
                         return
                     }

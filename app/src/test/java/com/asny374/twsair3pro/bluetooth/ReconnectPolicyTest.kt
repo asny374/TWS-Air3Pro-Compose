@@ -209,7 +209,7 @@ class ReconnectPolicyTest {
     }
 
     @Test
-    fun fastFirstRetryAndOsOnlineReconnectStayWithinHourlyCap() {
+    fun fastFirstRetryAndOnlineCooldownProbeRespectBudgetAndHourlyCap() {
         val engine = ReconnectBudgetEngine()
         val now = 4_000_000L
         // 刚开盖 ACL 在线且首连失败 -> 2s 快速补连而非 60s
@@ -217,21 +217,45 @@ class ReconnectPolicyTest {
         assertTrue(fast is ReconnectBudgetEngine.Decision.Proceed)
         assertEquals(2_000L, (fast as ReconnectBudgetEngine.Decision.Proceed).delayMs)
 
-        // 此前耳机在盒内耗尽 5 次尝试后，用户切回前台且系统确认耳机已在线 -> 放行立即直连
-        val exhausted = ReconnectBudgetEngine(
+        // 1.1 验收 A：attempt=5、在线、冷却未满 -> Stop，不得清零 attempt
+        val exhaustedNotCooled = ReconnectBudgetEngine(
             initialAttempt = ReconnectBudgetEngine.MAX_ATTEMPTS,
             initialExhaustedAt = now - 30_000L
         )
-        val online = exhausted.requestAutoConnect(now, allowCooldownRelease = true, deviceOnlineInOs = true)
-        assertTrue(online is ReconnectBudgetEngine.Decision.Proceed)
-        assertEquals(0L, (online as ReconnectBudgetEngine.Decision.Proceed).delayMs)
+        assertTrue(
+            exhaustedNotCooled.requestAutoConnect(now, allowCooldownRelease = true, deviceOnlineInOs = true)
+                is ReconnectBudgetEngine.Decision.Stop
+        )
+        assertEquals(ReconnectBudgetEngine.MAX_ATTEMPTS, exhaustedNotCooled.attempt)
 
-        // 但若 1 小时 20 次上限已满，即使在线也必须拦截防死循环
+        // 1.1 验收 B：attempt=5、在线、冷却满后连续申请 10 次 -> 最多放行 1 次试探，其余全部 Stop，attempt 不回落清零
+        val afterCooldown = now + ReconnectBudgetEngine.COOLDOWN_MS + 1_000L
+        var proceeds = 0
+        var stops = 0
+        for (k in 0 until 10) {
+            val dec = exhaustedNotCooled.requestAutoConnect(
+                afterCooldown + k * 1_000L,
+                allowCooldownRelease = true,
+                deviceOnlineInOs = true
+            )
+            when (dec) {
+                is ReconnectBudgetEngine.Decision.Proceed -> proceeds++
+                is ReconnectBudgetEngine.Decision.Stop -> stops++
+            }
+            assertEquals(ReconnectBudgetEngine.MAX_ATTEMPTS, exhaustedNotCooled.attempt)
+        }
+        assertEquals(1, proceeds)
+        assertEquals(9, stops)
+
+        // 1.1 验收 C：1 小时 20 次上限已满时，即使系统在线且冷却已满也必须拦截
         val rateLimited = ReconnectBudgetEngine(
-            initialAttempt = 0,
-            initialExhaustedAt = 0L,
+            initialAttempt = ReconnectBudgetEngine.MAX_ATTEMPTS,
+            initialExhaustedAt = now - ReconnectBudgetEngine.COOLDOWN_MS - 1_000L,
             initialHistory = (0 until ReconnectBudgetEngine.MAX_PER_HOUR).map { now - 5_000L - it * 1_000L }
         )
-        assertTrue(rateLimited.requestAutoConnect(now, allowCooldownRelease = true, deviceOnlineInOs = true) is ReconnectBudgetEngine.Decision.Stop)
+        assertTrue(
+            rateLimited.requestAutoConnect(now, allowCooldownRelease = true, deviceOnlineInOs = true)
+                is ReconnectBudgetEngine.Decision.Stop
+        )
     }
 }

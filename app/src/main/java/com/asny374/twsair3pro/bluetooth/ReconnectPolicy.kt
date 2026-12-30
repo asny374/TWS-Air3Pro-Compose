@@ -134,7 +134,8 @@ internal class ReconnectBudgetEngine(
     /**
      * 申请一次非手动自动连接（冷启动 / onResume / 进程恢复）：
      * 与 ACL/定时重连共享同一套预算与小时频控，杜绝 autoConnectLast 绕过预算。
-     * 若系统已确认耳机当前处于蓝牙在线态（deviceOnlineInOs = true），允许绕过此前耳机在盒时累积的尝试耗尽状态，仍严守 1 小时频控。
+     * 注意（1.1）：系统显示蓝牙在线（deviceOnlineInOs = true）只能复用「冷却后放行 1 次试探」语义，
+     * 严禁清零 attempt 或 flapDetected；预算清零仅允许「用户手动连接」或「稳定连接满 15s」。
      */
     fun requestAutoConnect(
         now: Long,
@@ -154,11 +155,8 @@ internal class ReconnectBudgetEngine(
             )
         }
         if (attempt >= MAX_ATTEMPTS) {
-            if (deviceOnlineInOs) {
-                attempt = 0
-                exhaustedAt = 0L
-                flapDetected = false
-            } else if (!allowCooldownRelease || !tryReleaseOneAfterCooldown(now)) {
+            val canTryCooldownProbe = allowCooldownRelease || deviceOnlineInOs
+            if (!canTryCooldownProbe || !tryReleaseOneAfterCooldown(now)) {
                 if (exhaustedAt == 0L) exhaustedAt = now
                 return Decision.Stop(
                     reason = "自动连接预算已耗尽（$attempt/$MAX_ATTEMPTS），需点连接重试",
@@ -257,25 +255,28 @@ internal class HeartbeatBackoffPolicy {
         const val PROBE_ACK_WINDOW_MS = 5_000L
         val FG_PROBE_BACKOFF_MS = longArrayOf(30_000L, 60_000L, 120_000L)
         val BG_PROBE_BACKOFF_MS = longArrayOf(60_000L, 120_000L, 240_000L)
-        val DEEP_PROBE_BACKOFF_MS = longArrayOf(120_000L, 240_000L, 360_000L)
+        // 深度省电档（1.2）：180s 空闲探活 + 5s 窗口 + 60s 退避 + 5s + 90s 退避 + 5s = 345s（≤6 分钟判死）
+        val DEEP_PROBE_BACKOFF_MS = longArrayOf(60_000L, 90_000L, 120_000L)
 
         fun checkIntervalMs(background: Boolean, deepPowerSave: Boolean = false): Long = when {
-            background && deepPowerSave -> 120_000L
+            background && deepPowerSave -> 90_000L
             background -> 60_000L
             else -> 15_000L
         }
 
         fun probeIdleThresholdMs(background: Boolean, deepPowerSave: Boolean = false): Long = when {
-            background && deepPowerSave -> 360_000L
+            background && deepPowerSave -> 180_000L
             background -> 180_000L
             else -> 45_000L
         }
 
-        // 空闲阈值可能刚好落在两次检查之间，再为探活回包保留一个窗口。
-        fun rxFreshWindowMs(background: Boolean, deepPowerSave: Boolean = false): Long =
-            probeIdleThresholdMs(background, deepPowerSave) +
+        // 空闲阈值可能刚好落在两次检查之间，再为探活回包保留一个窗口；深度省电档上限不超过 300s。
+        fun rxFreshWindowMs(background: Boolean, deepPowerSave: Boolean = false): Long {
+            val raw = probeIdleThresholdMs(background, deepPowerSave) +
                 checkIntervalMs(background, deepPowerSave) +
                 PROBE_ACK_WINDOW_MS
+            return if (background && deepPowerSave) minOf(raw, 275_000L) else raw
+        }
     }
 
     sealed class Action {
@@ -357,10 +358,13 @@ internal class HeartbeatBackoffPolicy {
             val nextBackoff = currentBackoffMs(background, consecutiveProbeFails, deepPowerSave)
             return Action.SendProbe(consecutiveProbeFails + 1, nextBackoff)
         }
-        // 4. 计算下一次唤醒时间（不低于基础检查间隔，且至少 15s，杜绝 5s 硬唤醒）
+        // 4. 睡眠时长与空闲阈值/退避截止时间严格联动（1.2），避免阈值已到却还要再多睡一整段检查间隔
         val checkInterval = checkIntervalMs(background, deepPowerSave)
         val waitForNext = if (nextAllowedProbeAt > now) {
-            maxOf(checkInterval, nextAllowedProbeAt - now)
+            (nextAllowedProbeAt - now).coerceAtLeast(1_000L)
+        } else if (lastRxAt > 0L && now >= lastRxAt) {
+            val untilThreshold = (lastRxAt + threshold - now).coerceAtLeast(1_000L)
+            minOf(checkInterval, untilThreshold)
         } else {
             checkInterval
         }

@@ -36,10 +36,10 @@ object RefreshCfg {
             .apply()
     }
 
-    fun widgetSec(ctx: Context): Int = get(ctx, K_WIDGET, 30, 15, 1800)
+    fun widgetSec(ctx: Context): Int = get(ctx, K_WIDGET, 120, 60, 1800)
     fun customWidgetMs(ctx: Context): Long =
         if (dev(ctx) && prefs(ctx).contains(K_WIDGET)) {
-            prefs(ctx).getInt(K_WIDGET, 30).coerceIn(15, 1800) * 1000L
+            prefs(ctx).getInt(K_WIDGET, 120).coerceIn(60, 1800) * 1000L
         } else 0L
 
     fun throttleMs(ctx: Context): Int = get(ctx, K_THROTTLE, 200, 0, 5000)

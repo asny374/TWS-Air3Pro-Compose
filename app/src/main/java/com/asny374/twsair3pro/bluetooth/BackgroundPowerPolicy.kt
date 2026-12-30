@@ -40,23 +40,24 @@ internal object BackgroundPowerPolicy {
     ) {
         fun label(): String = when (mode) {
             PowerMode.ACTIVE_FOREGROUND -> "前台实时同步"
-            PowerMode.WIDGET_RESPONSIVE -> "亮屏小部件实时同步（每 ${widgetSyncIntervalMs / 1000} 秒）"
+            PowerMode.WIDGET_RESPONSIVE -> "事件驱动同步（保底每 ${widgetSyncIntervalMs / 1000} 秒）"
             PowerMode.POWER_SAVE_SCREEN_OFF -> "息屏省电（已暂停小部件轮询与高频心跳）"
             PowerMode.POWER_SAVE_DEEP -> if (widgetSyncIntervalMs == 0L) {
                 "深度省电（已暂停小部件轮询，极低频保活）"
             } else {
-                "轻度省电（耳机待机/系统省电，每 ${widgetSyncIntervalMs / 1000} 秒同步）"
+                "轻度省电（耳机待机/系统省电，保底每 ${widgetSyncIntervalMs / 1000} 秒）"
             }
             PowerMode.IDLE_DISCONNECTED -> "未连接静默（零后台轮询）"
         }
     }
 
-    const val WIDGET_SYNC_NORMAL_MS = 30_000L
-    const val WIDGET_SYNC_FAST_NO_SAVER_MS = 15_000L
-    const val WIDGET_SYNC_DEEP_BRIGHT_MS = 90_000L
+    const val WIDGET_SYNC_NORMAL_MS = 120_000L
+    const val WIDGET_SYNC_FAST_NO_SAVER_MS = 60_000L
+    const val WIDGET_SYNC_DEEP_BRIGHT_MS = 180_000L
     const val WIDGET_SYNC_SCREEN_OFF_NO_SAVER_MS = 180_000L
     const val WAKE_SYNC_MIN_STALE_MS = 5_000L
-    const val PERIODIC_SYNC_MIN_STALE_MS = 10_000L
+    /** 事件驱动优先（3.2）：近期 60s 内已有实时收包时免发冗余蓝牙轮询包。 */
+    const val PERIODIC_SYNC_MIN_STALE_MS = 60_000L
 
     fun evaluate(input: Input): Decision {
         if (!input.connected) {

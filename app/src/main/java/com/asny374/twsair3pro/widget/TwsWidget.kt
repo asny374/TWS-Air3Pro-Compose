@@ -15,6 +15,11 @@ import com.asny374.twsair3pro.R
 import com.asny374.twsair3pro.bluetooth.GaiaClient
 import com.asny374.twsair3pro.data.RefreshCfg
 import com.asny374.twsair3pro.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
 internal fun widgetConnectionText(connected: Boolean, cached: Boolean, status: String): String = when {
@@ -44,6 +49,7 @@ class TwsWidget : AppWidgetProvider() {
     companion object {
         const val ACTION_SET_ANC = "com.asny374.twsair3pro.WIDGET_SET_ANC"
         private val UI = Handler(Looper.getMainLooper())
+        private val WORK = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         @Volatile private var lastRefreshAt = 0L
         @Volatile private var refreshPending = false
         @Volatile private var scheduled = false
@@ -209,7 +215,8 @@ class TwsWidget : AppWidgetProvider() {
             }
             val conn = widgetConnectionText(connected, cached, humanStatus(status))
             val hasCache = batL >= 0 || batR >= 0 || batCase >= 0 || ancKnown
-            val suffix = if (cached && !connected && hasCache) "（上次）" else ""
+            // 1.2：超新鲜度窗口（cached=true，即使 connected 仍为 true）也必须标注「（上次）」，不得冒充实时状态
+            val suffix = if (cached && hasCache) "（上次）" else ""
             val fullStatus = "$conn · $anc$suffix"
             val compactStatus = if (ancHint.isNotEmpty()) "$conn · $ancHint" else "$conn$suffix"
             val casePct = pct(batCase)
@@ -325,15 +332,18 @@ class TwsWidget : AppWidgetProvider() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             v.setOnClickPendingIntent(R.id.widget_root, open)
-            v.setOnClickPendingIntent(R.id.widget_anc_on, ancIntent(ctx, 0))
-            v.setOnClickPendingIntent(R.id.widget_anc_off, ancIntent(ctx, 1))
-            v.setOnClickPendingIntent(R.id.widget_anc_trans, ancIntent(ctx, 2))
+            // 未连接时直接绑定 Activity PendingIntent，彻底规避 Android 14/15 后台广播拉起 Activity 被 BAL 静默拦截
+            val canSwitchDirect = connected || GaiaClient.peek()?.st?.let { it.connected && it.handshakeOk } == true
+            v.setOnClickPendingIntent(R.id.widget_anc_on, if (canSwitchDirect) ancIntent(ctx, 0) else open)
+            v.setOnClickPendingIntent(R.id.widget_anc_off, if (canSwitchDirect) ancIntent(ctx, 1) else open)
+            v.setOnClickPendingIntent(R.id.widget_anc_trans, if (canSwitchDirect) ancIntent(ctx, 2) else open)
         }
 
         private fun ancIntent(ctx: Context, mode: Int): PendingIntent {
             val i = Intent(ctx, TwsWidget::class.java)
                 .setAction(ACTION_SET_ANC)
                 .putExtra("mode", mode)
+                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
             return PendingIntent.getBroadcast(
                 ctx, 10 + mode, i,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -344,15 +354,26 @@ class TwsWidget : AppWidgetProvider() {
     }
 
     override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
-        val g = GaiaClient.peek()
-        if (g != null) {
-            g.onWidgetVisibleSync()
-        } else {
-            maybeWakeClientForWidget(ctx)
-        }
         val views = buildViews(ctx)
         for (id in ids) mgr.updateAppWidget(id, views)
         scheduleNext(ctx)
+        val app = ctx.applicationContext
+        val pending = goAsync()
+        WORK.launch {
+            try {
+                withTimeoutOrNull(2_500L) {
+                    val g = GaiaClient.peek()
+                    if (g != null) {
+                        g.onWidgetVisibleSync()
+                    } else {
+                        maybeWakeClientForWidget(app)
+                    }
+                    refreshNow(app)
+                }
+            } finally {
+                pending.finish()
+            }
+        }
     }
 
     override fun onDisabled(ctx: Context) {
@@ -361,6 +382,7 @@ class TwsWidget : AppWidgetProvider() {
             scheduledRun?.let { UI.removeCallbacks(it) }
             pendingRun?.let { UI.removeCallbacks(it) }
             scheduled = false
+            scheduledPeriodMs = 0L
             refreshPending = false
         }
     }
@@ -405,14 +427,30 @@ class TwsWidget : AppWidgetProvider() {
         if (ACTION_SET_ANC != intent.action) return
         val mode = intent.getIntExtra("mode", -1)
         if (mode !in 0..2) return
+        val app = ctx.applicationContext
         val g = GaiaClient.peek()
-        if (g != null && g.usable()) {
-            // 条目 6：统一走读回确认流程，不乐观伪造当前模式，失败明确展示「切换失败」
-            g.requestWidgetAncSwitch(mode)
+        if (g != null && (g.usable() || (g.st.connected && g.st.handshakeOk))) {
+            // 使用 goAsync() 保持前台广播优先级直至 304 写出与 560 读回完成，防后台进程被系统冻结导致小部件无响应
+            val pending = goAsync()
+            WORK.launch {
+                try {
+                    withTimeoutOrNull(4_500L) {
+                        g.requestWidgetAncSwitchAwait(mode)
+                    }
+                } finally {
+                    pending.finish()
+                }
+            }
         } else {
-            ctx.startActivity(
-                Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
+            try {
+                ctx.startActivity(
+                    Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } catch (_: Exception) {
+                // 极端情况下 BAL 拦截时仍尝试后台静默唤醒目标耳机
+                maybeWakeClientForWidget(app)
+                refreshImmediate(app)
+            }
         }
     }
 }

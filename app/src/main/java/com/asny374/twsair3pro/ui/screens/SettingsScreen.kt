@@ -226,7 +226,7 @@ fun SettingsScreen(
                 vm.gaia.powerPolicySummary()
             }
             Text(
-                text = "亮屏看桌面时即时同步小部件（每 30 秒自动更新）；息屏、耳机待机或系统省电时自动暂停小部件轮询并拉长心跳。\n当前策略：$powerSummary",
+                text = "事件驱动优先：状态变化、亮屏解锁与按钮点击即时同步小部件（后台保底每 120 秒）；息屏、耳机待机或系统省电时自动暂停小部件轮询并进入有界深度心跳。\n当前策略：$powerSummary",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -312,7 +312,7 @@ fun SettingsScreen(
             val tick = ui.statsVersion
             SectionCard("自定义刷新参数") {
                 DevRefreshSlider(ctx, vm, tick, "状态变化节流间隔", RefreshCfg.K_THROTTLE, 200, 0, 5000, 50, "ms")
-                DevRefreshSlider(ctx, vm, tick, "小部件刷新间隔", RefreshCfg.K_WIDGET, 30, 15, 1800, 15, "秒")
+                DevRefreshSlider(ctx, vm, tick, "小部件保底刷新间隔", RefreshCfg.K_WIDGET, 120, 60, 1800, 30, "秒")
                 Text(
                     text = "关键状态（连接/电量/降噪/亮屏解锁）会零延迟即时推送到小部件；开启自动省电后，息屏时将自动暂停周期轮询。",
                     style = MaterialTheme.typography.bodySmall,

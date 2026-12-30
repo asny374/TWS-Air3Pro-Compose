@@ -18,9 +18,9 @@ class UsageTrackerTest {
             arrayOf(SharedPreferences::class.java, SharedPreferences.Editor::class.java)
         ) { proxy, method, args ->
             when (method.name) {
-                "getString", "getLong", "getInt" -> values[args[0]] ?: args[1]
+                "getString", "getLong", "getInt", "getBoolean" -> values[args[0]] ?: args[1]
                 "edit" -> proxy
-                "putString", "putLong", "putInt" -> proxy.also { edits[args[0] as String] = args[1] }
+                "putString", "putLong", "putInt", "putBoolean" -> proxy.also { edits[args[0] as String] = args[1] }
                 "remove" -> proxy.also { edits[args[0] as String] = null }
                 "apply" -> {
                     edits.forEach { (k, v) -> if (v == null) values.remove(k) else values[k] = v }
@@ -274,5 +274,88 @@ class UsageTrackerTest {
         )
         assertEquals(60_000L, s.durationMs(now = 500_000L))
         assertEquals(30_000L, s.totalAncMs(mode = 0, now = 500_000L))
+    }
+
+    @Test
+    fun crashRecoveryDoesNotDoubleCountStandbyAndIsIdempotent() {
+        val t0 = 1_000_000L
+        val tenMin = 10 * 60_000L
+        val twoHours = 2 * 3_600_000L
+
+        // 2.1 验收 A：使用 10 分钟 -> 待机 2 小时 -> 进程被杀恢复：activeMs 和 ancMs 仅计入 10 分钟使用段
+        val standbySession = UsageTracker.Session(
+            start = t0,
+            end = 0L,
+            activeMs = tenMin,
+            ancMs = longArrayOf(tenMin, 0L, 0L),
+            segStart = t0 + tenMin,
+            ancSegStart = 0L,
+            ancSegMode = 0,
+            inStandby = true,
+            standbyReason = "盒内充电"
+        )
+        val standbyValues = mutableMapOf<String, Any>(
+            "usageCur" to UsageTracker.enc(standbySession),
+            "usageCurSegStart" to (t0 + tenMin),
+            "usageCurAncMode" to 0,
+            "usageCurAncStart" to 0L,
+            "usageCurStandby" to true,
+            "usageCurSeen" to (t0 + tenMin + twoHours)
+        )
+        val standbyPrefs = preferences(standbyValues)
+        val ed1 = standbyPrefs.edit()
+        val recoveredStandby = UsageTracker.recoverPersistedSession(standbyPrefs, ed1)
+        ed1.apply()
+        assertNotNull(recoveredStandby)
+        assertEquals(tenMin, recoveredStandby!!.activeMs)
+        assertEquals(tenMin, recoveredStandby.ancMs[0])
+        assertFalse(recoveredStandby.inStandby)
+        // 幂等验证：再次恢复不会二次累加
+        val ed1b = standbyPrefs.edit()
+        assertEquals(null, UsageTracker.recoverPersistedSession(standbyPrefs, ed1b))
+
+        // 2.1 验收 B：非待机被杀恢复：只结算到 usageCurSeen，不多不少
+        val activeSession = UsageTracker.Session(
+            start = t0,
+            end = 0L,
+            activeMs = 0L,
+            ancMs = longArrayOf(0L, 0L, 0L),
+            segStart = t0,
+            ancSegStart = t0,
+            ancSegMode = 2,
+            inStandby = false
+        )
+        val activeValues = mutableMapOf<String, Any>(
+            "usageCur" to UsageTracker.enc(activeSession),
+            "usageCurSegStart" to t0,
+            "usageCurAncMode" to 2,
+            "usageCurAncStart" to t0,
+            "usageCurStandby" to false,
+            "usageCurSeen" to (t0 + tenMin)
+        )
+        val activePrefs = preferences(activeValues)
+        val ed2 = activePrefs.edit()
+        val recoveredActive = UsageTracker.recoverPersistedSession(activePrefs, ed2)
+        ed2.apply()
+        assertNotNull(recoveredActive)
+        assertEquals(tenMin, recoveredActive!!.activeMs)
+        assertEquals(tenMin, recoveredActive.ancMs[2])
+
+        // 2.1 验收 C：旧格式数据（30 列无待机字段、无 usageCurStandby 键）能正常解码不崩、结算至 seen 不虚增
+        val legacyEncoded = "$t0,0,0,90,90,80,85,85,80,0,0,0,0,0,0,0,0,0,0,0,0,0,,0,0,0,0,0,0,0"
+        val legacyValues = mutableMapOf<String, Any>(
+            "usageCur" to legacyEncoded,
+            "usageCurSegStart" to t0,
+            "usageCurAncMode" to 1,
+            "usageCurAncStart" to t0,
+            "usageCurSeen" to (t0 + tenMin)
+        )
+        val legacyPrefs = preferences(legacyValues)
+        val ed3 = legacyPrefs.edit()
+        val recoveredLegacy = UsageTracker.recoverPersistedSession(legacyPrefs, ed3)
+        ed3.apply()
+        assertNotNull(recoveredLegacy)
+        assertEquals(tenMin, recoveredLegacy!!.activeMs)
+        assertEquals(tenMin, recoveredLegacy.ancMs[1])
     }
 }

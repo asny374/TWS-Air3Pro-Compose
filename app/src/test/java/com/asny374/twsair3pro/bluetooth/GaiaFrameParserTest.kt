@@ -262,6 +262,44 @@ class GaiaFrameParserTest {
     }
 
     @Test
+    fun handshakeV3DowngradeExpiresAfterTtlAndHandlesLegacyRecords() {
+        val store = MemoryStore()
+        val neg = GaiaVersionNegotiator(store)
+        val mac = "AA:BB:CC:DD:00:99"
+        val t0 = 50_000_000L
+
+        // 1. v4 握手失败降级到 v3 并成功 -> 记录降级时间，7 天内直接 v3
+        assertEquals(4, neg.beginSession(mac, manualPolicy = 0, now = t0))
+        assertTrue(neg.onHandshakeFailure("timeout") is GaiaVersionNegotiator.DowngradeResult.TryVersion)
+        assertTrue(neg.onHandshakeSuccess(mac, responseFrameVer = 3, now = t0))
+        assertEquals(3, neg.beginSession(mac, manualPolicy = 0, now = t0 + 3 * 24 * 3600_000L))
+
+        // 手动策略（强制 v3）即使超过 TTL 也不触发重探
+        val afterTtl = t0 + GaiaVersionNegotiator.HANDSHAKE_DOWNGRADE_TTL_MS + 1_000L
+        assertEquals(3, neg.beginSession(mac, manualPolicy = 1, now = afterTtl))
+
+        // 2. 过期后自动先试 v4；若仍失败降回 v3 则刷新时间戳，7 天内不再重探（且同次连接不反复横跳）
+        assertEquals(4, neg.beginSession(mac, manualPolicy = 0, now = afterTtl))
+        val retryDown = neg.onHandshakeFailure("still v3 only")
+        assertTrue(retryDown is GaiaVersionNegotiator.DowngradeResult.TryVersion)
+        assertEquals(3, (retryDown as GaiaVersionNegotiator.DowngradeResult.TryVersion).ver)
+        assertTrue(neg.onHandshakeSuccess(mac, responseFrameVer = 3, now = afterTtl))
+        assertEquals(3, neg.beginSession(mac, manualPolicy = 0, now = afterTtl + 2 * 24 * 3600_000L))
+
+        // 3. 再次过期后重探 v4 成功 -> 清除降级记录，档案恢复 v4
+        val afterTtl2 = afterTtl + GaiaVersionNegotiator.HANDSHAKE_DOWNGRADE_TTL_MS + 1_000L
+        assertEquals(4, neg.beginSession(mac, manualPolicy = 0, now = afterTtl2))
+        assertTrue(neg.onHandshakeSuccess(mac, responseFrameVer = 4, now = afterTtl2))
+        assertEquals(4, neg.beginSession(mac, manualPolicy = 0, now = afterTtl2 + 1_000L))
+        assertEquals(4, neg.versionFor(519))
+
+        // 4. 旧档案（仅存 hs=3 无时间戳）-> 视为已过期，重探 v4 一次不崩
+        val legacyMac = "11:22:33:44:55:66"
+        store.putInt("protoHsVer_$legacyMac", 3)
+        assertEquals(4, neg.beginSession(legacyMac, manualPolicy = 0, now = t0))
+    }
+
+    @Test
     fun parsesMacBytesRoundTrip() {
         val b = GaiaClient.macBytes("AA:BB:CC:01:02:FF")!!
         assertEquals("AA:BB:CC:01:02:FF", GaiaClient.macStr(b, 0))
