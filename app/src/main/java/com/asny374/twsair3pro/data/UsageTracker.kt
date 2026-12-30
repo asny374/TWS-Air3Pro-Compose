@@ -607,11 +607,31 @@ object UsageTracker {
     fun onAnc(c: Context, mode: Int) {
         val s = cur ?: return
         if (!enabled(c) || mode !in 0..2) return
-        val now = System.currentTimeMillis()
-        closeAncSeg(now)
+        applyAncMode(s, mode, System.currentTimeMillis())
+        saveCur(c, force = true)
+    }
+
+    /** 纯函数更新会话降噪档位（R1-1）：待机态只更新模式记录、绝不重启或结算 ancSegStart，避免待机时间混入 ancMs。 */
+    internal fun applyAncMode(s: Session, mode: Int, now: Long) {
+        if (mode !in 0..2) return
+        if (s.inStandby) {
+            s.ancSegMode = mode
+            s.ancSegStart = 0L
+            return
+        }
+        if (s.ancSegMode in 0..2 && s.ancSegStart > 0L) {
+            s.ancMs[s.ancSegMode] += (now - s.ancSegStart).coerceAtLeast(0L)
+        }
         s.ancSegMode = mode
         s.ancSegStart = now
-        saveCur(c, force = true)
+    }
+
+    /** 返回在线且「未在充电」耳机中的最低电量；若无符合条件的耳机返回 -1（R2-3：避免单耳充电吞掉另一只低电量提醒）。 */
+    fun lowestUnchargedBattery(l: Int, r: Int, chargeBits: Int): Int {
+        val lUncharged = if (l in 0..100 && (chargeBits and 1) == 0) l else Int.MAX_VALUE
+        val rUncharged = if (r in 0..100 && (chargeBits and 2) == 0) r else Int.MAX_VALUE
+        val best = minOf(lUncharged, rUncharged)
+        return if (best == Int.MAX_VALUE) -1 else best
     }
 
     private fun closeAncSeg(now: Long) {
@@ -648,7 +668,7 @@ object UsageTracker {
         }
         if (s.ancSegMode < 0 && noiseMode in 0..2) {
             s.ancSegMode = noiseMode
-            s.ancSegStart = now
+            s.ancSegStart = if (s.inStandby) 0L else now
         }
         settlePendingCharge(c, l, r, caseBat, caseLive, now)
         if (!s.inStandby && s.lastBatAt > 0L && now > s.lastBatAt && now - s.lastBatAt <= 10 * 60 * 1000L) {
@@ -844,10 +864,11 @@ object UsageTracker {
     }
 
     private fun maybeLowRemind(c: Context, l: Int, r: Int, bits: Int, mode: Int, now: Long) {
-        if ((bits and 3) != 0) return
-        val minBat = minOf(if (l < 0) 101 else l, if (r < 0) 101 else r)
-        if (minBat > 100) return
-        val mins = predictMinutes(c, l, r, mode)
+        val minBat = lowestUnchargedBattery(l, r, bits)
+        if (minBat < 0) return
+        val unchargedL = if ((bits and 1) == 0) l else -1
+        val unchargedR = if ((bits and 2) == 0) r else -1
+        val mins = predictMinutes(c, unchargedL, unchargedR, mode)
         val low = minBat <= 20 || (mins in 0..30)
         if (!low) return
         val reminderKey = historyKey(c, LOW_REMIND_AT)
@@ -1012,10 +1033,16 @@ object UsageTracker {
     @Synchronized
     fun exportCsv(c: Context): String {
         ensureLoaded(c)
-        val now = System.currentTimeMillis()
-        val f = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
         val all = sessions(c)
         cur?.let { all.add(it) }
+        val chargeList = charges(c)
+        return formatCsv(all, chargeList, System.currentTimeMillis())
+    }
+
+    internal fun formatCsv(all: List<Session>, chargeList: List<Charge>, now: Long): String {
+        // R1-6：无任何使用或充电记录时返回空串，避免仅导出空表头绕过 ExportValidator 判空
+        if (all.isEmpty() && chargeList.isEmpty()) return ""
+        val f = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
         return buildString {
             appendLine("开始时间,结束时间,时长分钟,左起%,右起%,盒起%,左止%,右止%,盒止%,降噪分钟,关闭分钟,通透分钟,左掉电%,右掉电%,耗电率%/时,结束原因")
             for (s in all) {
@@ -1033,7 +1060,7 @@ object UsageTracker {
                     .append(csvCell(s.reason)).append('\n')
             }
             appendLine("\n充电记录\n开始,结束,对象,从%,到%,推断")
-            for (ch in charges(c)) {
+            for (ch in chargeList) {
                 append(f.format(Date(ch.start))).append(',')
                     .append(f.format(Date(ch.end))).append(',')
                     .append(csvCell(ch.what)).append(',')

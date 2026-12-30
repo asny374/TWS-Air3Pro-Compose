@@ -183,7 +183,7 @@ fun LogScreen(
         SectionCard(modifier = Modifier.weight(1f)) {
             if (lines.isEmpty()) {
                 Text(
-                    text = if (ui.logEnabled) "暂无日志" else "日志记录未开启，可在设置页打开「记录日志」。",
+                    text = if (ui.logEnabled) "暂无日志" else "日志记录未开启，可在设置页打开「记录原始帧日志」。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

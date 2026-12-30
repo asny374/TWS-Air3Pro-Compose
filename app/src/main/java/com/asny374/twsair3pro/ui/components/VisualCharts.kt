@@ -150,9 +150,18 @@ fun StatusPulseDot(
     pulsing: Boolean,
     modifier: Modifier = Modifier
 ) {
+    if (!pulsing) {
+        Box(
+            modifier = modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(color)
+        )
+        return
+    }
     val infinite = rememberInfiniteTransition(label = "pulse")
     val alpha by infinite.animateFloat(
-        initialValue = if (pulsing) 0.25f else 0.9f,
+        initialValue = 0.25f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
         label = "pulseAlpha"
@@ -161,7 +170,7 @@ fun StatusPulseDot(
         modifier = modifier
             .size(10.dp)
             .clip(CircleShape)
-            .background(color.copy(alpha = if (pulsing) alpha else 1f))
+            .background(color.copy(alpha = alpha))
     )
 }
 

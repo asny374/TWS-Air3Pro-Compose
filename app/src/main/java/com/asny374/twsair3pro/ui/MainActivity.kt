@@ -87,8 +87,8 @@ class MainActivity : ComponentActivity() {
                 val enabled = state == BluetoothAdapter.STATE_ON
                 btEnabledState.value = enabled
                 if (enabled) {
+                    // R1-2：蓝牙刚开启时仅刷新列表，自动回连统一交由 GaiaClient 1.5s 缓冲执行，避免 0ms 并发秒败扣预算
                     resumeTick.intValue++
-                    vm.autoConnectLast(hasBtPerm())
                 }
             }
         }
@@ -515,6 +515,7 @@ private fun TwsMainScaffold(
                     3 -> SettingsScreen(
                         vm = vm,
                         ui = ui,
+                        resumeTick = resumeTick,
                         hasNotifPerm = hasNotifPerm,
                         notifPermanentlyDenied = notifPermanentlyDenied,
                         onRequestNotifPerm = onRequestNotifPerm,

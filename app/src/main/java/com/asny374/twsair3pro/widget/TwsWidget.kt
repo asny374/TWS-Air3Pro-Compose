@@ -28,10 +28,17 @@ internal fun widgetConnectionText(connected: Boolean, cached: Boolean, status: S
     else -> "已连接"
 }
 
-internal fun widgetAncDescription(label: String, connected: Boolean, liveAnc: Boolean, selected: Boolean): String {
+internal fun widgetAncDescription(
+    label: String,
+    connected: Boolean,
+    liveAnc: Boolean,
+    selected: Boolean,
+    staleLink: Boolean = false
+): String {
     if (liveAnc && selected) return "$label，当前降噪模式"
     val previous = if (selected) "，上次降噪模式" else ""
     val action = when {
+        staleLink -> "链路无响应，点击唤醒切换"
         !connected -> "未连接，点击打开应用"
         !liveAnc -> "状态待同步，点击切换"
         else -> "点击切换"
@@ -161,24 +168,28 @@ class TwsWidget : AppWidgetProvider() {
             val batL: Int
             val batR: Int
             val batCase: Int
+            val chargeBits: Int
             val noiseMode: Int
             val ancLevel: Int
             val cached: Boolean
             val caseLive: Boolean
             val liveAnc: Boolean
+            val staleLink: Boolean
             val ancHint: String
 
             if (g != null) {
                 val st = g.st
                 connected = st.usable
+                staleLink = st.connected && st.handshakeOk && !st.linkAlive
                 val rxFresh = st.isRxFresh(
                     background = !g.isAppForeground(),
                     deepPowerSave = g.isDeepPowerSave()
                 )
-                status = if (st.connected && st.handshakeOk && !st.linkAlive) "链路无响应" else st.statusText
+                status = if (staleLink) "链路无响应" else st.statusText
                 batL = st.batL
                 batR = st.batR
                 batCase = st.batCase
+                chargeBits = if (connected && rxFresh) st.chargeBits else 0
                 noiseMode = st.noiseMode
                 ancLevel = st.ancLevel
                 cached = st.cachedBat || !connected || !rxFresh
@@ -187,10 +198,12 @@ class TwsWidget : AppWidgetProvider() {
                 ancHint = st.widgetAncHint
             } else {
                 connected = false
+                staleLink = false
                 status = "未连接"
                 batL = p.getInt("cacheBatL", -1)
                 batR = p.getInt("cacheBatR", -1)
                 batCase = p.getInt("cacheBatCase", -1)
+                chargeBits = 0
                 noiseMode = p.getInt("cacheNoiseMode", -1)
                 ancLevel = p.getInt("cacheAncLevel", -1)
                 cached = true
@@ -219,24 +232,29 @@ class TwsWidget : AppWidgetProvider() {
             val suffix = if (cached && hasCache) "（上次）" else ""
             val fullStatus = "$conn · $anc$suffix"
             val compactStatus = if (ancHint.isNotEmpty()) "$conn · $ancHint" else "$conn$suffix"
-            val casePct = pct(batCase)
-            val lineBat = batteryLine(batL, batR, caseLive, batCase, casePct)
-            val compactBat = "L ${pct(batL)} · R ${pct(batR)}" +
-                if (caseLive || batCase >= 0) " · 盒 $casePct" else ""
+            val chgL = !cached && (chargeBits and 1) != 0
+            val chgR = !cached && (chargeBits and 2) != 0
+            val chgCase = caseLive && (chargeBits and 4) != 0
+            val batLText = pct(batL, chgL)
+            val batRText = pct(batR, chgR)
+            val casePct = pct(batCase, chgCase)
+            val lineBat = batteryLine(batLText, batRText, caseLive, batCase, casePct)
+            val compactBat = "L$batLText R$batRText" +
+                if (caseLive || batCase >= 0) " 盒$casePct" else ""
             val caseLabel = if (caseLive || batCase < 0) "充电盒" else "充电盒(上次)"
 
             val map = linkedMapOf(
-                SizeF(104f, 48f) to layoutLine(ctx, R.layout.widget_tws_2x1, compactStatus, compactBat, noiseMode, liveAnc, connected),
-                SizeF(220f, 48f) to layoutLine(ctx, R.layout.widget_tws_4x1, fullStatus, lineBat, noiseMode, liveAnc, connected),
-                SizeF(104f, 104f) to layoutCards(ctx, R.layout.widget_tws_2x2, compactStatus, pct(batL), pct(batR), casePct, caseLabel, noiseMode, liveAnc, connected),
-                SizeF(220f, 104f) to layoutCards(ctx, R.layout.widget_tws_4x2, fullStatus, pct(batL), pct(batR), casePct, caseLabel, noiseMode, liveAnc, connected)
+                SizeF(104f, 48f) to layoutLine(ctx, R.layout.widget_tws_2x1, compactStatus, compactBat, noiseMode, liveAnc, connected, staleLink),
+                SizeF(220f, 48f) to layoutLine(ctx, R.layout.widget_tws_4x1, fullStatus, lineBat, noiseMode, liveAnc, connected, staleLink),
+                SizeF(104f, 104f) to layoutCards(ctx, R.layout.widget_tws_2x2, compactStatus, batLText, batRText, casePct, caseLabel, noiseMode, liveAnc, connected, staleLink),
+                SizeF(220f, 104f) to layoutCards(ctx, R.layout.widget_tws_4x2, fullStatus, batLText, batRText, casePct, caseLabel, noiseMode, liveAnc, connected, staleLink)
             )
             return RemoteViews(map)
         }
 
         private fun batteryLine(
-            batL: Int,
-            batR: Int,
+            batLText: String,
+            batRText: String,
             caseLive: Boolean,
             batCase: Int,
             casePct: String
@@ -246,7 +264,7 @@ class TwsWidget : AppWidgetProvider() {
                 batCase >= 0 -> "盒(上次)$casePct"
                 else -> "盒 --%"
             }
-            return "左 ${pct(batL)}  右 ${pct(batR)}  $caseStr"
+            return "左 $batLText  右 $batRText  $caseStr"
         }
 
         private fun humanStatus(raw: String?): String {
@@ -271,12 +289,13 @@ class TwsWidget : AppWidgetProvider() {
             battery: String,
             noiseMode: Int,
             liveAnc: Boolean,
-            connected: Boolean
+            connected: Boolean,
+            staleLink: Boolean
         ): RemoteViews {
             val v = RemoteViews(ctx.packageName, layoutId)
             v.setTextViewText(R.id.widget_status, status)
             v.setTextViewText(R.id.widget_battery, battery)
-            bindButtonsAndRoot(ctx, v, noiseMode, liveAnc, connected)
+            bindButtonsAndRoot(ctx, v, noiseMode, liveAnc, connected, staleLink)
             return v
         }
 
@@ -290,7 +309,8 @@ class TwsWidget : AppWidgetProvider() {
             caseLabel: String,
             noiseMode: Int,
             liveAnc: Boolean,
-            connected: Boolean
+            connected: Boolean,
+            staleLink: Boolean
         ): RemoteViews {
             val v = RemoteViews(ctx.packageName, layoutId)
             v.setTextViewText(R.id.widget_status, status)
@@ -298,7 +318,7 @@ class TwsWidget : AppWidgetProvider() {
             v.setTextViewText(R.id.widget_bat_r, batR)
             v.setTextViewText(R.id.widget_bat_case, batCase)
             v.setTextViewText(R.id.widget_bat_case_label, caseLabel)
-            bindButtonsAndRoot(ctx, v, noiseMode, liveAnc, connected)
+            bindButtonsAndRoot(ctx, v, noiseMode, liveAnc, connected, staleLink)
             return v
         }
 
@@ -307,7 +327,8 @@ class TwsWidget : AppWidgetProvider() {
             v: RemoteViews,
             noiseMode: Int,
             liveAnc: Boolean,
-            connected: Boolean
+            connected: Boolean,
+            staleLink: Boolean
         ) {
             val btnIds = intArrayOf(R.id.widget_anc_on, R.id.widget_anc_off, R.id.widget_anc_trans)
             val labels = arrayOf("降噪", "关闭", "通透")
@@ -323,7 +344,13 @@ class TwsWidget : AppWidgetProvider() {
                     if (liveAnc && noiseMode == mode) R.drawable.widget_btn_selected else R.drawable.widget_btn
                 )
                 v.setTextColor(btnIds[mode], btnTextColor)
-                val desc = widgetAncDescription(labels[mode], connected, liveAnc, selected = noiseMode == mode)
+                val desc = widgetAncDescription(
+                    label = labels[mode],
+                    connected = connected,
+                    liveAnc = liveAnc,
+                    selected = noiseMode == mode,
+                    staleLink = staleLink
+                )
                 v.setContentDescription(btnIds[mode], desc)
             }
             val open = PendingIntent.getActivity(
@@ -333,7 +360,7 @@ class TwsWidget : AppWidgetProvider() {
             )
             v.setOnClickPendingIntent(R.id.widget_root, open)
             // 未连接时直接绑定 Activity PendingIntent，彻底规避 Android 14/15 后台广播拉起 Activity 被 BAL 静默拦截
-            val canSwitchDirect = connected || GaiaClient.peek()?.st?.let { it.connected && it.handshakeOk } == true
+            val canSwitchDirect = connected || staleLink
             v.setOnClickPendingIntent(R.id.widget_anc_on, if (canSwitchDirect) ancIntent(ctx, 0) else open)
             v.setOnClickPendingIntent(R.id.widget_anc_off, if (canSwitchDirect) ancIntent(ctx, 1) else open)
             v.setOnClickPendingIntent(R.id.widget_anc_trans, if (canSwitchDirect) ancIntent(ctx, 2) else open)
@@ -350,7 +377,8 @@ class TwsWidget : AppWidgetProvider() {
             )
         }
 
-        private fun pct(v: Int): String = if (v in 0..100) "$v%" else "--%"
+        private fun pct(v: Int, charging: Boolean = false): String =
+            if (v in 0..100) "${if (charging) "⚡" else ""}$v%" else "--%"
     }
 
     override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {

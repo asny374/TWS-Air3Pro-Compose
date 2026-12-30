@@ -358,4 +358,39 @@ class UsageTrackerTest {
         assertEquals(tenMin, recoveredLegacy!!.activeMs)
         assertEquals(tenMin, recoveredLegacy.ancMs[1])
     }
+
+    @Test
+    fun standbyAncUpdatesDoNotRestartAncTimerOrInflateDuration() {
+        val t0 = 2_000_000L
+        val s = UsageTracker.Session(
+            start = t0,
+            activeMs = 60_000L,
+            ancMs = longArrayOf(60_000L, 0L, 0L),
+            ancSegMode = 0,
+            ancSegStart = 0L,
+            inStandby = true,
+            standbyReason = "盒内充电"
+        )
+        // 待机中收到 560 降噪切换回包：只更新模式记录，绝不开启 ancSegStart 计时
+        UsageTracker.applyAncMode(s, mode = 2, now = t0 + 300_000L)
+        assertEquals(2, s.ancSegMode)
+        assertEquals(0L, s.ancSegStart)
+        assertEquals(60_000L, s.ancMs[0])
+        assertEquals(0L, s.ancMs[2])
+        assertEquals(0L, s.totalAncMs(2, now = t0 + 900_000L))
+    }
+
+    @Test
+    fun lowestUnchargedBatteryHandlesSingleEarChargingAndEmptyCsvReturnsBlank() {
+        // 左耳在盒充电（bit0=1），右耳佩戴剩 12% 未充 -> 必须返回 12%，不吞低电量告警
+        assertEquals(12, UsageTracker.lowestUnchargedBattery(l = 90, r = 12, chargeBits = 0x01))
+        // 左右均 15%，仅右耳在充 -> 必须返回左耳 15%
+        assertEquals(15, UsageTracker.lowestUnchargedBattery(l = 15, r = 15, chargeBits = 0x02))
+        // 双耳都在充 -> 返回 -1（不报低电量）
+        assertEquals(-1, UsageTracker.lowestUnchargedBattery(l = 10, r = 10, chargeBits = 0x03))
+        // 无任何会话与充电记录 -> CSV 导出返回空串，避免导出空表头
+        assertEquals("", UsageTracker.formatCsv(emptyList(), emptyList(), now = 1_000_000L))
+        val nonEmpty = UsageTracker.formatCsv(listOf(UsageTracker.Session(start = 1000L, end = 61_000L, activeMs = 60_000L)), emptyList(), now = 61_000L)
+        assertTrue(nonEmpty.contains("开始时间"))
+    }
 }

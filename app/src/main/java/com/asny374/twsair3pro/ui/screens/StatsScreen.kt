@@ -73,7 +73,10 @@ fun StatsScreen(
             confirmLabel = "清空",
             onConfirm = {
                 UsageTracker.clearAll(ctx)
-                if (st.usable) UsageTracker.onConnect(ctx)
+                if (st.connected) {
+                    UsageTracker.onConnect(ctx)
+                    vm.gaia.syncUsageStateNow()
+                }
                 vm.bumpStats()
                 vm.showFeedback("使用记录已清空", toastToo = true)
             },
@@ -104,7 +107,10 @@ fun StatsScreen(
                 value = if (usageEnabled) 1 else 0,
                 onToggle = { v ->
                     UsageTracker.setEnabled(ctx, v == 1)
-                    if (v == 1 && st.usable) UsageTracker.onConnect(ctx) // 连接中开启立即开始记本次会话
+                    if (v == 1 && st.connected) {
+                        UsageTracker.onConnect(ctx)
+                        vm.gaia.syncUsageStateNow()
+                    }
                     vm.bumpStats()
                     vm.showFeedback("使用记录${if (v == 1) "已开启" else "已关闭"}", toastToo = true)
                 }

@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -65,6 +67,7 @@ import com.asny374.twsair3pro.widget.TwsWidget
 fun SettingsScreen(
     vm: MainViewModel,
     ui: MainUiState,
+    resumeTick: Int = 0,
     hasNotifPerm: Boolean,
     notifPermanentlyDenied: Boolean,
     onRequestNotifPerm: ((() -> Unit)?) -> Unit,
@@ -248,6 +251,36 @@ fun SettingsScreen(
                         }) {
                             Text(if (notifPermanentlyDenied) "去设置" else "申请权限")
                         }
+                    }
+                }
+            }
+            val ignoringBatteryOpt = remember(resumeTick) {
+                try {
+                    ctx.getSystemService(PowerManager::class.java)
+                        ?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (ignoringBatteryOpt) {
+                        "电池优化：已关闭限制（后台保活与小部件响应稳定）"
+                    } else {
+                        "电池优化：受系统限制（息屏/后台可能冻结小部件）"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (ignoringBatteryOpt) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f)
+                )
+                if (!ignoringBatteryOpt) {
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = { openBatteryOptSettings(ctx, onOpenAppSettings) }) {
+                        Text("去关闭限制")
                     }
                 }
             }
@@ -472,13 +505,23 @@ private fun DevRefreshSlider(
         max = max,
         step = step,
         unit = unit,
-        onValueChange = { v ->
+        onValueChange = { },
+        onValueChangeFinished = { v ->
             RefreshCfg.set(ctx, key, v)
             TwsWidget.onCfgChanged(ctx)
             vm.gaia.refreshBatPoll()
-        },
-        onValueChangeFinished = { v ->
             vm.showFeedback("$label：$v$unit", toastToo = true)
         }
     )
+}
+
+private fun openBatteryOptSettings(ctx: Context, fallbackOpenAppSettings: () -> Unit) {
+    try {
+        ctx.startActivity(
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    } catch (_: Exception) {
+        fallbackOpenAppSettings()
+    }
 }

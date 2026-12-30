@@ -45,15 +45,26 @@ import com.asny374.twsair3pro.ui.components.SettingSwitchRow
 @Composable
 fun NotConnectedCard(
     vm: MainViewModel,
+    st: GaiaState,
     hasBtPerm: Boolean,
     btEnabled: Boolean,
     onGoHome: () -> Unit
 ) {
     val ad = vm.adapter()
+    val isStaleLink = st.connected && st.handshakeOk && !st.linkAlive
+    val isBusyConn = !st.connected && (st.connecting || st.reconnecting)
+    val title = when {
+        isStaleLink -> "链路无响应"
+        st.reconnecting -> "重连中…"
+        st.connecting -> "连接中…"
+        else -> "未连接"
+    }
     val hint = when {
         !hasBtPerm -> "还没给蓝牙权限，先回首页处理。"
         ad == null -> "这台手机没有蓝牙，用不了耳机控制。"
         !btEnabled -> "蓝牙没开，先回首页打开蓝牙。"
+        isStaleLink -> "耳机已连接但暂时未回应，可点「立即探活」恢复或回首页重新连接。"
+        isBusyConn -> vm.humanStatus(st.statusText)
         else -> "先回首页连接耳机后再调整手势与功能。"
     }
     Column(
@@ -61,7 +72,7 @@ fun NotConnectedCard(
             .fillMaxSize()
             .padding(horizontal = 16.dp, vertical = 8.dp)
     ) {
-        SectionCard("未连接") {
+        SectionCard(title) {
             Text(
                 text = hint,
                 style = MaterialTheme.typography.bodyMedium,
@@ -69,9 +80,14 @@ fun NotConnectedCard(
             )
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onGoHome) { Text("去首页") }
-                if (vm.gaia.lastMac().isNotEmpty() && hasBtPerm && btEnabled) {
-                    OutlinedButton(onClick = { vm.reconnectLast() }) { Text("连接上次耳机") }
+                if (isStaleLink) {
+                    Button(onClick = { vm.probeLink() }) { Text("立即探活") }
+                    OutlinedButton(onClick = onGoHome) { Text("去首页") }
+                } else {
+                    Button(onClick = onGoHome) { Text("去首页") }
+                    if (!isBusyConn && vm.gaia.lastMac().isNotEmpty() && hasBtPerm && btEnabled) {
+                        OutlinedButton(onClick = { vm.reconnectLast() }) { Text("连接上次耳机") }
+                    }
                 }
             }
         }
@@ -88,7 +104,7 @@ fun ControlScreen(
     btEnabled: Boolean
 ) {
     if (!st.usable) {
-        NotConnectedCard(vm = vm, hasBtPerm = hasBtPerm, btEnabled = btEnabled, onGoHome = { vm.setTab(0) })
+        NotConnectedCard(vm = vm, st = st, hasBtPerm = hasBtPerm, btEnabled = btEnabled, onGoHome = { vm.setTab(0) })
         return
     }
 
@@ -322,9 +338,9 @@ fun ControlScreen(
                             dev.mac == ui.dualPendingMac && ui.dualPendingAction == "disconnect"
                         Button(
                             onClick = { vm.dualSwitchTo(dev) },
-                            enabled = !dualBusy,
+                            enabled = !dualBusy && dev.state != 2,
                             contentPadding = compactPad
-                        ) { Text(if (switchingThis) "设置中…" else "切换到它") }
+                        ) { Text(if (switchingThis) "设置中…" else if (dev.state == 2) "当前活动" else "切换到它") }
                         OutlinedButton(
                             onClick = { vm.dualDisconnect(dev) },
                             enabled = !dualBusy,

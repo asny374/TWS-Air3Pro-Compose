@@ -419,9 +419,8 @@ fun HomeScreen(
                     )
                 }
 
-                val lowCharging = (st.batL == total && (st.chargeBits and 1) != 0) ||
-                    (st.batR == total && (st.chargeBits and 2) != 0)
-                if (!stale && total in 0..20 && !lowCharging) {
+                val lowUncharged = UsageTracker.lowestUnchargedBattery(st.batL, st.batR, st.chargeBits)
+                if (!stale && lowUncharged in 0..20) {
                     Spacer(Modifier.height(10.dp))
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -429,7 +428,7 @@ fun HomeScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "耳机电量偏低（$total%），建议尽快放回充电盒",
+                            text = "耳机电量偏低（$lowUncharged%），建议尽快放回充电盒",
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onErrorContainer,

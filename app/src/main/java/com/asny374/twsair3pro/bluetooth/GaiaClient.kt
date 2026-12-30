@@ -619,6 +619,18 @@ class GaiaClient private constructor(context: Context) {
             TwsWidget.refreshImmediate(ctx)
             return
         }
+        // R2-1（P0）：息屏深度省电降级为 linkAlive=false（connected && handshakeOk && !usable）时，亮屏必须立即发 519 唤醒探活
+        if (s.connected && s.handshakeOk) {
+            val gen = reconnectGen.get()
+            startHeartbeat(gen, resetFails = false)
+            if (now - lastWakeSyncAt >= 1_500L || source == Intent.ACTION_USER_PRESENT) {
+                lastWakeSyncAt = now
+                log("亮屏/解锁唤醒探测陈旧链路（$source）")
+                sendForce(519)
+            }
+            TwsWidget.refreshImmediate(ctx)
+            return
+        }
         if (!s.connected && !s.connecting && !isManualDisconnect() && fgService()) {
             val online = synchronized(this) {
                 resolveLastDeviceLocked()?.let { probeDeviceAclConnected(it) == true } == true
@@ -672,6 +684,9 @@ class GaiaClient private constructor(context: Context) {
                 sendForce(519)
                 sendForce(560)
             }
+        } else if (s.connected && s.handshakeOk) {
+            // R2-1：链路处于 stale/无响应态时立刻发 519 探活恢复
+            sendForce(519)
         } else if (!s.connected && !s.connecting && !isManualDisconnect() &&
             fgService() && hasBtConnectPermission() && isBluetoothEnabled()
         ) {
@@ -682,6 +697,25 @@ class GaiaClient private constructor(context: Context) {
                 requestAutoConnect("小部件刷新同步", allowCooldownRelease = true, interruptBackoff = true)
             }
         }
+    }
+
+    /** 主动探活当前连接（供控制页链路无响应卡片或手动唤醒调用）。 */
+    fun probeLinkNow(): Boolean {
+        val s = st
+        if (!s.connected || !s.handshakeOk) return false
+        val ok = sendForce(519)
+        if (s.usable) sendForce(560)
+        return ok
+    }
+
+    /** 清空统计或重新开启统计后，立即将当前设备的待机态与已确认降噪档位同步进 UsageTracker。 */
+    fun syncUsageStateNow() {
+        val s = st
+        if (!s.connected) return
+        if (s.noiseMode in 0..2 && s.ancConfirmedAt >= s.handshakeAt && s.ancConfirmedAt > 0L) {
+            UsageTracker.onAnc(ctx, s.noiseMode)
+        }
+        syncUsageStandby(s)
     }
 
     fun lastMac(): String = prefs.getString("lastMac", "").orEmpty()
@@ -2395,7 +2429,11 @@ class GaiaClient private constructor(context: Context) {
                 } else null
                 val retryV3 = versionNegotiator.onQueryResponse(cmd, sentVersion, failed)
                 val mappedCmd = if (cmd == 305 && (u(p, 1) == 5 || u(p, 1) == 6)) 3050 + u(p, 1) else cmd
-                val sub = if (cmd == 561 || cmd == 544) u(p, 1) else -1
+                val sub = when (cmd) {
+                    561, 544 -> u(p, 1)
+                    587 -> u(p, 7) // R2-5：透传双连接业务结果字节（1=成功，其余=失败），避免失败干等 4 秒超时
+                    else -> -1
+                }
                 val status = u(p, 0)
                 if (failed) {
                     log("  状态字=$status（失败，不解析覆盖状态）")
@@ -2594,7 +2632,11 @@ class GaiaClient private constructor(context: Context) {
                         val m = FW_PATTERN.matcher(json)
                         if (m.find()) {
                             val fw = m.group(1).orEmpty()
-                            _state.update { it.copy(fwVerStr = fw) }
+                            if (fw.isNotEmpty() && fw != _state.value.fwVerStr) {
+                                val next = _state.value.copy(fwVerStr = fw)
+                                _state.value = next
+                                saveCache(next)
+                            }
                         }
                     }
                 } catch (e: Exception) {

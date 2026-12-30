@@ -2,6 +2,20 @@
 
 All notable changes to **TWS-Air3Pro-Compose** are documented in this file.
 
+## [v1.1.5] - 2026-12-30 (`versionCode = 8`)
+
+### Fixed
+- **亮屏/小部件唤醒 stale 链路漏分支（P0）**：修复息屏深度省电降级为 `linkAlive=false`（`connected && handshakeOk && !usable`）后，亮屏解锁（`onScreenWake`）与小部件刷新（`onWidgetVisibleSync`）漏判分支不发 `519` 探活的问题。
+- **待机期降噪计时重启（P1）**：`UsageTracker.onAnc` / `onBattery` 在 `inStandby=true` 时不再重启 `ancSegStart`，彻底杜绝待机期收到 `560`/`519` 污染 `ancMs`。
+- **蓝牙重开双重自动连接（P1）**：移除 `MainActivity.btStateReceiver` 在 `STATE_ON` 0ms 的重复 `autoConnectLast`，统一由 `GaiaClient` 1.5s 缓冲发起回连，避免秒败扣预算。
+- **统计清空/重开未同步待机态（P1）**：新增 `GaiaClient.syncUsageStateNow()`，在统计页清空记录或重新启用统计时立即同步当前待机态与降噪模式。
+- **控制页状态误报（P1）**：控制页未就绪卡片区分「链路无响应（支持一键探活）」「连接/重连中」与「未连接」；双连接当前活动设备禁用重复点击「切换到它」。
+- **双连接 `587` 失败立即反馈与延迟补查防串代（P1）**：透传 `587` 业务结果字节 `p[7]`，失败时立即报错回滚而不再干等 4 秒超时；手势与双连延迟读回均增加 `gen` 与活跃身份校验。
+- **单耳充电吞掉另一只低电量提醒（P1）**：新增 `UsageTracker.lowestUnchargedBattery()`，统一用于后台低电量通知与首页低电量警示横幅。
+- **`2×1` 小部件顶栏权重挤压（P1）**：修正 `widget_tws_2x1.xml` 为状态 `weight=1`、电量 `wrap_content`，避免长状态文本把电量挤没。
+- **开发者刷新滑块拖动轰炸 IPC（P1）**：`DevRefreshSlider` 改为仅在松手（`onValueChangeFinished`）时落盘并刷新小部件/轮询。
+- **其余完善（P2）**：`StatusPulseDot` 在 `pulsing=false` 时不再空转无限动画；无统计记录时 `exportCsv` 返回空串供校验器准确提示；`548` 解析的 `fwVerStr` 同步落盘缓存；小部件实时充电态显示 `⚡` 标识并修正 stale 链路无障碍文案；设置页「连接保持」新增系统电池优化白名单状态检测与一键跳转入口；修正日志页开关名称提示。
+
 ## [v1.1.4] - 2026-12-30 (`versionCode = 7`)
 
 ### Fixed

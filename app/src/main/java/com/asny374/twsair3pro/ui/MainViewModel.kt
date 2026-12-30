@@ -272,6 +272,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             if (resp.isResp && resp.status != 0) continue
+            // R2-5：双连接业务结果帧 587 明确报非 1（失败）时立刻失败并回滚，不再干等 4 秒超时
+            if (op.key == "dualsw" && resp.cmd == 587 && resp.subCmd >= 0 && resp.subCmd != 1) {
+                val detail = if (gaia.devMode()) "（结果码 ${resp.subCmd}）" else ""
+                failOp(op, "${op.label}失败：耳机未能完成切换$detail")
+                continue
+            }
             if (op.checker != null && resp.cmd in op.confirmCmds) {
                 op.readbackReceived = true
                 if (op.checker.invoke()) {
@@ -780,6 +786,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun probeLink() {
+        if (!gaia.probeLinkNow()) {
+            showFeedback("当前未连接，请先回首页连接耳机", toastToo = true)
+            return
+        }
+        showFeedback("已发送链路探测，等待耳机回应…", toastToo = false)
+    }
+
     fun setDoubleGesture(isLeft: Boolean, code: Int) {
         val st = gaia.st
         val label = if (isLeft) "左耳双击" else "右耳双击"
@@ -791,17 +805,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             confirmCmds = intArrayOf(514),
             checker = { if (isLeft) gaia.st.doubleL == code else gaia.st.doubleR == code },
             sendAction = {
-                val ok = if (isLeft) {
+                if (isLeft) {
                     if (st.doubleR < 0) false else gaia.sendAwaitWrite(258, code, st.doubleR).isSuccess
                 } else {
                     if (st.doubleL < 0) false else gaia.sendAwaitWrite(258, st.doubleL, code).isSuccess
                 }
-                if (ok) {
-                    viewModelScope.launch { delay(400L); if (gaia.usable()) gaia.sendForce(514) }
-                }
-                ok
             },
-            rollbackQuery = { if (gaia.usable()) gaia.sendForce(514) }
+            rollbackQuery = { if (gaia.usable()) gaia.sendForce(514) },
+            readbackCmd = 514
         )
     }
 
@@ -811,6 +822,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val key = if (isLong) "long" else "triple"
         val ackCmd = if (isLong) 3055 else 3056
         val label = (if (isLeft) "左耳" else "右耳") + (if (isLong) "长按" else "三击")
+        val opGen = gaia.gen()
         sendOp(
             key = key,
             label = label,
@@ -832,11 +844,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else gaia.sendAwaitWrite(305, type, other, code).isSuccess
                 }
                 if (ok) {
-                    viewModelScope.launch { delay(400L); if (gaia.usable()) gaia.sendForceAwaitWrite(561, type) }
+                    viewModelScope.launch {
+                        delay(400L)
+                        if (gaia.gen() == opGen && gaia.usable() && opRegistry.contains(key)) {
+                            gaia.sendForceAwaitWrite(561, type)
+                        }
+                    }
                 }
                 ok
             },
-            rollbackQuery = { if (gaia.usable()) viewModelScope.launch { gaia.sendForceAwaitWrite(561, type) } }
+            rollbackQuery = {
+                if (gaia.gen() == opGen && gaia.usable()) {
+                    viewModelScope.launch { gaia.sendForceAwaitWrite(561, type) }
+                }
+            }
         )
     }
 
@@ -876,7 +897,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             armOpTimeout(op)
             delay(600L)
-            if (gaia.usable() && isOpActive(op)) {
+            if (gaia.gen() == op.gen && gaia.usable() && isOpActive(op)) {
                 gaia.sendForce(588)
                 gaia.sendForce(585)
             }
@@ -886,6 +907,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun dualSwitchTo(target: DualDevice) {
         if (opRegistry.contains("dual") || opRegistry.contains("dualdel")) {
             showFeedback("双连接操作进行中，等它完成再试", toastToo = true)
+            return
+        }
+        if (target.state == 2) {
+            showFeedback("「${target.name}」已是当前活动设备", toastToo = false)
             return
         }
         removePending("dualsw")
@@ -917,9 +942,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             armOpTimeout(op)
             delay(600L)
-            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
+            if (gaia.gen() == op.gen && gaia.usable() && isOpActive(op)) gaia.sendForce(585)
             delay(2100L)
-            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
+            if (gaia.gen() == op.gen && gaia.usable() && isOpActive(op)) gaia.sendForce(585)
         }
     }
 
@@ -954,9 +979,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             armOpTimeout(op)
             delay(600L)
-            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
+            if (gaia.gen() == op.gen && gaia.usable() && isOpActive(op)) gaia.sendForce(585)
             delay(2100L)
-            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
+            if (gaia.gen() == op.gen && gaia.usable() && isOpActive(op)) gaia.sendForce(585)
         }
     }
 
@@ -1003,9 +1028,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             armOpTimeout(op)
             delay(600L)
-            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
+            if (gaia.gen() == op.gen && gaia.usable() && isOpActive(op)) gaia.sendForce(585)
             delay(2100L)
-            if (gaia.usable() && isOpActive(op)) gaia.sendForce(585)
+            if (gaia.gen() == op.gen && gaia.usable() && isOpActive(op)) gaia.sendForce(585)
         }
     }
 
