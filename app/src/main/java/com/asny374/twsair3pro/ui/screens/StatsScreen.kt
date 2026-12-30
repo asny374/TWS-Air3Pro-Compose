@@ -150,18 +150,30 @@ fun StatsScreen(
                 )
             }
 
-            if (curS != null) {
+            if (curS != null && st.connected) {
                 Spacer(Modifier.height(10.dp))
+                val standby = curS.inStandby || !st.usable
+                val standbyLabel = when {
+                    !st.usable -> "链路待机"
+                    curS.standbyReason.isNotBlank() -> curS.standbyReason
+                    else -> "待机中"
+                }
                 Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    color = if (standby) MaterialTheme.colorScheme.surfaceContainerHighest
+                    else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "本次会话已用 ${UsageTracker.fmtDur(curS.durationMs(System.currentTimeMillis()))}  ·  左掉 ${curS.dropL}%  右掉 ${curS.dropR}%",
+                        text = if (standby) {
+                            "待机中（$standbyLabel） · 已暂停计时 · 本次有效使用 ${UsageTracker.fmtDur(curS.durationMs(System.currentTimeMillis()))}"
+                        } else {
+                            "使用中 · 本次已用 ${UsageTracker.fmtDur(curS.durationMs(System.currentTimeMillis()))}  ·  左掉 ${curS.dropL}%  右掉 ${curS.dropR}%"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        color = if (standby) MaterialTheme.colorScheme.onSurfaceVariant
+                        else MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                     )
                 }

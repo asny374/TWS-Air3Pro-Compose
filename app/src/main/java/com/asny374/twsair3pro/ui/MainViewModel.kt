@@ -10,6 +10,7 @@ import android.content.Intent
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.asny374.twsair3pro.BuildConfig
 import com.asny374.twsair3pro.bluetooth.ConnService
 import com.asny374.twsair3pro.bluetooth.DualDevice
 import com.asny374.twsair3pro.bluetooth.FindStopSequence
@@ -21,6 +22,7 @@ import com.asny374.twsair3pro.bluetooth.OpIdentityRegistry
 import com.asny374.twsair3pro.bluetooth.RefreshTracker
 import com.asny374.twsair3pro.data.PrivacyMask
 import com.asny374.twsair3pro.data.RefreshCfg
+import com.asny374.twsair3pro.data.UpdateChecker
 import com.asny374.twsair3pro.data.UsageTracker
 import com.asny374.twsair3pro.widget.TwsWidget
 import kotlinx.coroutines.Dispatchers
@@ -64,7 +66,9 @@ data class MainUiState(
     val feedbackText: String = "",
     val feedbackIsError: Boolean = false,
     val logVersion: Int = 0,
-    val statsVersion: Int = 0
+    val statsVersion: Int = 0,
+    val checkingUpdate: Boolean = false,
+    val updateRelease: UpdateChecker.ReleaseInfo? = null
 )
 
 @SuppressLint("MissingPermission")
@@ -222,7 +226,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         // 仅当统计相关的字段变化时才递增 statsVersion，避免每帧无意义重建统计页
-        val statsSig = "${st.usable}|${st.batL}|${st.batR}|${st.batCase}|${st.batCaseLive}|${st.chargeBits}|${st.noiseMode}|${st.ancLevel}"
+        val statsSig = "${st.usable}|${st.batL}|${st.batR}|${st.batCase}|${st.batCaseLive}|${st.chargeBits}|${st.wearRaw}|${st.wearMonitor}|${st.noiseMode}|${st.ancLevel}"
         if (statsSig != lastStatsSig) {
             lastStatsSig = statsSig
             _uiState.update { it.copy(statsVersion = it.statsVersion + 1) }
@@ -1310,6 +1314,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (raw == "配对已删除") return "配对已被删除，请在系统蓝牙里重新配对"
         return raw
+    }
+
+    fun checkForUpdates() {
+        if (_uiState.value.checkingUpdate) return
+        _uiState.update { it.copy(checkingUpdate = true) }
+        showFeedback("正在检查更新…", toastToo = false)
+        viewModelScope.launch {
+            val res = UpdateChecker.checkLatest(BuildConfig.VERSION_NAME)
+            _uiState.update { it.copy(checkingUpdate = false) }
+            when (res) {
+                is UpdateChecker.CheckResult.UpdateAvailable -> {
+                    _uiState.update { it.copy(updateRelease = res.info) }
+                }
+                is UpdateChecker.CheckResult.UpToDate -> {
+                    showFeedback("当前已是最新版本 v${res.currentVersion}", toastToo = true)
+                }
+                is UpdateChecker.CheckResult.Error -> {
+                    showFeedback(res.message, toastToo = true)
+                }
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _uiState.update { it.copy(updateRelease = null) }
     }
 
     private fun isErrorText(s: String): Boolean {

@@ -1,6 +1,10 @@
 package com.asny374.twsair3pro.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -22,12 +26,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -84,6 +91,54 @@ fun SettingsScreen(
                 vm.showFeedback("刷新参数已恢复默认", toastToo = true)
             },
             onDismiss = { showResetRefresh = false }
+        )
+    }
+
+    ui.updateRelease?.let { rel ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissUpdateDialog() },
+            title = { Text("发现新版本 v${rel.version}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "当前版本：v${BuildConfig.VERSION_NAME}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (rel.notes.isNotBlank()) {
+                        Text(
+                            text = rel.notes,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    } else {
+                        Text(
+                            text = "已发布新版本，可点击下方按钮前往 GitHub 下载最新 APK 安装。",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val targetUrl = rel.apkUrl ?: rel.htmlUrl
+                    vm.dismissUpdateDialog()
+                    try {
+                        ctx.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    } catch (_: Exception) {
+                        vm.showFeedback("打不开浏览器，请手动前往 GitHub Releases 更新", toastToo = true)
+                    }
+                }) {
+                    Text(if (rel.apkUrl != null) "下载 APK" else "前往更新")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.dismissUpdateDialog() }) {
+                    Text("稍后再说")
+                }
+            }
         )
     }
 
@@ -283,7 +338,53 @@ fun SettingsScreen(
                     )
                 }
             }
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = { vm.checkForUpdates() },
+                    enabled = !ui.checkingUpdate,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(if (ui.checkingUpdate) "检查中…" else "检查更新")
+                }
+                OutlinedButton(
+                    onClick = { openFeedbackEmail(ctx, vm) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("反馈问题")
+                }
+            }
         }
+    }
+}
+
+private const val FEEDBACK_EMAIL = "asny374yx@gmail.com"
+
+private fun openFeedbackEmail(ctx: Context, vm: MainViewModel) {
+    val subject = "TWS轻控反馈 v${BuildConfig.VERSION_NAME}"
+    val body = buildString {
+        appendLine("请在此描述你遇到的问题或建议：")
+        appendLine()
+        appendLine("----------------")
+        appendLine("应用版本：v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        appendLine("设备型号：${Build.MANUFACTURER} ${Build.MODEL}")
+        appendLine("系统版本：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+    }
+    val mailtoUri = Uri.parse(
+        "mailto:$FEEDBACK_EMAIL?subject=${Uri.encode(subject)}&body=${Uri.encode(body)}"
+    )
+    val intent = Intent(Intent.ACTION_SENDTO, mailtoUri).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        ctx.startActivity(intent)
+    } catch (_: Exception) {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("反馈邮箱", FEEDBACK_EMAIL))
+        vm.showFeedback("未找到邮件应用，已复制邮箱 $FEEDBACK_EMAIL", toastToo = true)
     }
 }
 

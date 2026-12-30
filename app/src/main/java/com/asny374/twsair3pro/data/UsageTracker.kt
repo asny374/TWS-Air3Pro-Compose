@@ -132,13 +132,15 @@ object UsageTracker {
         var lastL: Int = -1,
         var lastR: Int = -1,
         var lastBatAt: Long = 0L,
-        var lastChargeBits: Int = 0
+        var lastChargeBits: Int = 0,
+        var inStandby: Boolean = false,
+        var standbyReason: String = ""
     ) {
         fun durationMs(now: Long): Long =
-            activeMs + if (end == 0L) (now - segStart).coerceAtLeast(0L) else 0L
+            activeMs + if (end == 0L && !inStandby) (now - segStart).coerceAtLeast(0L) else 0L
 
         fun totalAncMs(mode: Int, now: Long): Long =
-            ancMs[mode] + if (end == 0L && ancSegMode == mode && ancSegStart > 0L) {
+            ancMs[mode] + if (end == 0L && !inStandby && ancSegMode == mode && ancSegStart > 0L) {
                 (now - ancSegStart).coerceAtLeast(0L)
             } else 0L
     }
@@ -191,6 +193,62 @@ object UsageTracker {
     private var completedAgg: CompletedRateAgg? = null
 
     internal const val CASE_BASELINE_FRESH_MS = 30 * 60 * 1000L
+
+    /**
+     * 纯函数待机判定：
+     * - 链路不可用 -> 链路待机；
+     * - 所有在线耳机都在盒内充电 -> 盒内充电待机；
+     * - 佩戴检测开启（或未关闭）且双耳均未佩戴（wearRaw == 0） -> 离耳待机。
+     */
+    internal fun evaluateStandby(
+        usable: Boolean,
+        batL: Int,
+        batR: Int,
+        chargeBits: Int,
+        wearRaw: Int,
+        wearMonitor: Int
+    ): Pair<Boolean, String> {
+        if (!usable) return true to "链路待机"
+        val hasEar = batL >= 0 || batR >= 0
+        val leftChgOrAbsent = batL < 0 || (chargeBits and 1) != 0
+        val rightChgOrAbsent = batR < 0 || (chargeBits and 2) != 0
+        if (hasEar && leftChgOrAbsent && rightChgOrAbsent) {
+            return true to "盒内充电"
+        }
+        if (wearRaw == 0 && wearMonitor != 0) {
+            return true to "离耳待机"
+        }
+        return false to ""
+    }
+
+    /** 耳机进入或退出待机时暂停/恢复有效计时与降噪时长累计，杜绝待机期显示“工作中”并污染时长。 */
+    @Synchronized
+    fun onStandbyChanged(c: Context, standby: Boolean, reason: String) {
+        if (!enabled(c)) return
+        val s = cur ?: return
+        val now = System.currentTimeMillis()
+        if (standby) {
+            if (!s.inStandby) {
+                s.activeMs += (now - s.segStart).coerceAtLeast(0L)
+                closeAncSeg(now)
+                s.inStandby = true
+                s.standbyReason = reason.ifBlank { "待机中" }
+                s.lastBatAt = 0L
+                saveCur(c, force = true)
+            } else if (reason.isNotBlank() && s.standbyReason != reason) {
+                s.standbyReason = reason
+            }
+        } else {
+            if (s.inStandby) {
+                s.inStandby = false
+                s.standbyReason = ""
+                s.segStart = now
+                s.ancSegStart = now
+                s.lastBatAt = now
+                saveCur(c, force = true)
+            }
+        }
+    }
 
     /**
      * 纯函数放电区间记账（条目 11）：
@@ -564,7 +622,7 @@ object UsageTracker {
             s.ancSegStart = now
         }
         settlePendingCharge(c, l, r, caseBat, caseLive, now)
-        if (s.lastBatAt > 0L && now > s.lastBatAt && now - s.lastBatAt <= 10 * 60 * 1000L) {
+        if (!s.inStandby && s.lastBatAt > 0L && now > s.lastBatAt && now - s.lastBatAt <= 10 * 60 * 1000L) {
             val dt = now - s.lastBatAt
             // 仅当整段间隔处于单一已知降噪档位（无跨档切换且非未知档）才计入分档分母，杜绝未知/跨档污染
             val pureAncMode = s.ancSegMode in 0..2 && s.ancSegStart <= s.lastBatAt
@@ -573,7 +631,7 @@ object UsageTracker {
         trackChargeBits(c, chargeBits, l, r, if (caseLive) caseBat else -1, caseLive, now)
         s.lastL = l
         s.lastR = r
-        s.lastBatAt = now
+        if (!s.inStandby) s.lastBatAt = now
         s.lastChargeBits = chargeBits
         // 正常电量帧严格节流落盘（>=30s 一次），不在每帧写 SharedPreferences
         saveCur(c, force = false)
@@ -671,8 +729,12 @@ object UsageTracker {
         val now = System.currentTimeMillis()
         flushCaseSamples(c, now)
         val s = cur ?: return
-        closeAncSeg(now)
-        s.activeMs += (now - s.segStart).coerceAtLeast(0L)
+        if (!s.inStandby) {
+            closeAncSeg(now)
+            s.activeMs += (now - s.segStart).coerceAtLeast(0L)
+        }
+        s.inStandby = false
+        s.standbyReason = ""
         s.end = now
         s.reason = reason.orEmpty()
         val keep = enabled(c) && (s.activeMs >= 60 * 1000L || s.dropL + s.dropR > 0)

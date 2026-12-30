@@ -1161,6 +1161,7 @@ class GaiaClient private constructor(context: Context) {
                     }
                     is HeartbeatBackoffPolicy.Action.MarkUnresponsive -> {
                         _state.update { it.copy(linkAlive = false) }
+                        syncUsageStandby(_state.value)
                         log("心跳探活无响应（第 ${action.failCount} 次失败），退避 ${action.nextBackoffMs / 1000}s 后再探")
                         notifyWidget()
                         delay(action.nextBackoffMs)
@@ -2170,7 +2171,9 @@ class GaiaClient private constructor(context: Context) {
             } else if (vendor == 27) {
                 // 有效的错误响应也代表链路存活，不能稍后再报「无回包」。
                 heartbeatPolicy.onValidRx()
+                val wasUnresponsive = !st.linkAlive
                 _state.update { it.copy(lastRxAt = now, linkAlive = true) }
+                if (wasUnresponsive) syncUsageStandby(_state.value)
                 if (resp) {
                     lastRespAt[cmd] = now
                     if (cmd == 581 || cmd == 521) {
@@ -2211,6 +2214,18 @@ class GaiaClient private constructor(context: Context) {
         if (deadReason != null) onLinkDead(deadReason!!, gen)
     }
 
+    private fun syncUsageStandby(s: GaiaState) {
+        val (standby, reason) = UsageTracker.evaluateStandby(
+            usable = s.usable,
+            batL = s.batL,
+            batR = s.batR,
+            chargeBits = s.chargeBits,
+            wearRaw = s.wearRaw,
+            wearMonitor = s.wearMonitor
+        )
+        UsageTracker.onStandbyChanged(ctx, standby, reason)
+    }
+
     private fun applyVendor27FrameLocked(cmd: Int, p: ByteArray, now: Long) {
         when (cmd) {
             519 -> if (p.size >= 4) {
@@ -2233,6 +2248,7 @@ class GaiaClient private constructor(context: Context) {
                 }
                 _state.value = next
                 saveCache(next)
+                syncUsageStandby(next)
                 UsageTracker.onBattery(
                     ctx, next.batL, next.batR,
                     if (caseLive) next.batCase else -1,
@@ -2242,7 +2258,9 @@ class GaiaClient private constructor(context: Context) {
             525 -> if (p.size >= 2) {
                 val w = u(p, 1)
                 if (w != st.wearRaw) {
-                    _state.update { it.copy(wearRaw = w) }
+                    val next = _state.value.copy(wearRaw = w)
+                    _state.value = next
+                    syncUsageStandby(next)
                     sendForce(519) // 佩戴/入盒状态变化强制查电量，不被 2s 去重吞掉
                 }
             }
@@ -2310,7 +2328,11 @@ class GaiaClient private constructor(context: Context) {
                 val sub = u(p, 1)
                 if (sub == 5 || sub == 6) sendInternal(27, 561, byteArrayOf(sub.toByte()), forceQuery = true, onWritten = null)
             }
-            515 -> if (p.size >= 2) _state.update { it.copy(wearMonitor = bin(p, 1), wearMonitorConfirmedAt = now) }
+            515 -> if (p.size >= 2) {
+                val next = _state.value.copy(wearMonitor = bin(p, 1), wearMonitorConfirmedAt = now)
+                _state.value = next
+                syncUsageStandby(next)
+            }
             259 -> sendForce(515)
             523 -> if (p.size >= 2) _state.update { it.copy(autoPlay = bin(p, 1)) }
             267 -> sendForce(523)

@@ -10,7 +10,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.SizeF
-import android.util.TypedValue
 import android.widget.RemoteViews
 import com.asny374.twsair3pro.R
 import com.asny374.twsair3pro.bluetooth.GaiaClient
@@ -171,14 +170,15 @@ class TwsWidget : AppWidgetProvider() {
             val compactStatus = if (ancHint.isNotEmpty()) "$conn · $ancHint" else "$conn$suffix"
             val casePct = pct(batCase)
             val lineBat = batteryLine(batL, batR, caseLive, batCase, casePct)
-            val multiBat = "左 ${pct(batL)}\n右 ${pct(batR)}\n盒" +
-                "${if (caseLive) " " else if (batCase >= 0) "（上次）" else " "}$casePct"
+            val compactBat = "L ${pct(batL)} · R ${pct(batR)}" +
+                if (caseLive || batCase >= 0) " · 盒 $casePct" else ""
+            val caseLabel = if (caseLive || batCase < 0) "充电盒" else "充电盒(上次)"
 
             val map = linkedMapOf(
-                SizeF(110f, 64f) to layout(ctx, R.layout.widget_tws_2x1, compactStatus, lineBat, noiseMode, liveAnc, connected),
-                SizeF(250f, 64f) to layout(ctx, R.layout.widget_tws_4x1, fullStatus, lineBat, noiseMode, liveAnc, connected),
-                SizeF(110f, 110f) to layout(ctx, R.layout.widget_tws_2x2, fullStatus, multiBat, noiseMode, liveAnc, connected),
-                SizeF(250f, 110f) to layout(ctx, R.layout.widget_tws_4x2, fullStatus, lineBat, noiseMode, liveAnc, connected)
+                SizeF(104f, 48f) to layoutLine(ctx, R.layout.widget_tws_2x1, compactStatus, compactBat, noiseMode, liveAnc, connected),
+                SizeF(220f, 48f) to layoutLine(ctx, R.layout.widget_tws_4x1, fullStatus, lineBat, noiseMode, liveAnc, connected),
+                SizeF(104f, 104f) to layoutCards(ctx, R.layout.widget_tws_2x2, compactStatus, pct(batL), pct(batR), casePct, caseLabel, noiseMode, liveAnc, connected),
+                SizeF(220f, 104f) to layoutCards(ctx, R.layout.widget_tws_4x2, fullStatus, pct(batL), pct(batR), casePct, caseLabel, noiseMode, liveAnc, connected)
             )
             return RemoteViews(map)
         }
@@ -213,7 +213,7 @@ class TwsWidget : AppWidgetProvider() {
             return raw
         }
 
-        private fun layout(
+        private fun layoutLine(
             ctx: Context,
             layoutId: Int,
             status: String,
@@ -225,6 +225,39 @@ class TwsWidget : AppWidgetProvider() {
             val v = RemoteViews(ctx.packageName, layoutId)
             v.setTextViewText(R.id.widget_status, status)
             v.setTextViewText(R.id.widget_battery, battery)
+            bindButtonsAndRoot(ctx, v, noiseMode, liveAnc, connected)
+            return v
+        }
+
+        private fun layoutCards(
+            ctx: Context,
+            layoutId: Int,
+            status: String,
+            batL: String,
+            batR: String,
+            batCase: String,
+            caseLabel: String,
+            noiseMode: Int,
+            liveAnc: Boolean,
+            connected: Boolean
+        ): RemoteViews {
+            val v = RemoteViews(ctx.packageName, layoutId)
+            v.setTextViewText(R.id.widget_status, status)
+            v.setTextViewText(R.id.widget_bat_l, batL)
+            v.setTextViewText(R.id.widget_bat_r, batR)
+            v.setTextViewText(R.id.widget_bat_case, batCase)
+            v.setTextViewText(R.id.widget_bat_case_label, caseLabel)
+            bindButtonsAndRoot(ctx, v, noiseMode, liveAnc, connected)
+            return v
+        }
+
+        private fun bindButtonsAndRoot(
+            ctx: Context,
+            v: RemoteViews,
+            noiseMode: Int,
+            liveAnc: Boolean,
+            connected: Boolean
+        ) {
             val btnIds = intArrayOf(R.id.widget_anc_on, R.id.widget_anc_off, R.id.widget_anc_trans)
             val labels = arrayOf("降噪", "关闭", "通透")
             val btnTextColor = ctx.getColor(
@@ -233,7 +266,6 @@ class TwsWidget : AppWidgetProvider() {
             )
             for (mode in btnIds.indices) {
                 v.setTextViewText(btnIds[mode], labels[mode])
-                v.setTextViewTextSize(btnIds[mode], TypedValue.COMPLEX_UNIT_SP, 12f)
                 v.setInt(
                     btnIds[mode],
                     "setBackgroundResource",
@@ -252,7 +284,6 @@ class TwsWidget : AppWidgetProvider() {
             v.setOnClickPendingIntent(R.id.widget_anc_on, ancIntent(ctx, 0))
             v.setOnClickPendingIntent(R.id.widget_anc_off, ancIntent(ctx, 1))
             v.setOnClickPendingIntent(R.id.widget_anc_trans, ancIntent(ctx, 2))
-            return v
         }
 
         private fun ancIntent(ctx: Context, mode: Int): PendingIntent {

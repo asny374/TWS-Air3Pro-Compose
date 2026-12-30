@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- 4x2：顶部图标+状态，中部三张独立圆角电量小卡（左耳/右耳/充电盒），底部三钮全宽控制，零重叠零遮挡 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:gravity="center_vertical"
-    android:padding="16dp"
+    android:paddingHorizontal="12dp"
+    android:paddingVertical="10dp"
     android:background="@drawable/widget_bg">
     <LinearLayout
         android:layout_width="match_parent"
@@ -13,8 +14,8 @@
         android:gravity="center_vertical"
         android:orientation="horizontal">
         <ImageView
-            android:layout_width="28dp"
-            android:layout_height="28dp"
+            android:layout_width="20dp"
+            android:layout_height="20dp"
             android:src="@drawable/ic_launcher"
             android:contentDescription="@null" />
         <TextView
@@ -22,66 +23,175 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:layout_marginStart="10dp"
+            android:layout_marginStart="8dp"
             android:text="未连接"
-            android:textSize="15sp"
+            android:textSize="13sp"
             android:textStyle="bold"
             android:maxLines="1"
             android:ellipsize="end"
+            android:includeFontPadding="false"
             android:textColor="@android:color/system_accent1_200" />
     </LinearLayout>
-    <TextView
-        android:id="@+id/widget_battery"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:text="左 --%  右 --%  盒 --%"
-        android:textSize="17sp"
-        android:textStyle="bold"
-        android:maxLines="1"
-        android:ellipsize="end"
-        android:textColor="@android:color/system_neutral1_100" />
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="14dp"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:layout_marginTop="7dp"
+        android:orientation="horizontal">
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:paddingHorizontal="6dp"
+            android:paddingVertical="4dp"
+            android:background="@drawable/widget_bat_card">
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="左耳"
+                android:textSize="10sp"
+                android:maxLines="1"
+                android:includeFontPadding="false"
+                android:textColor="@android:color/system_neutral1_300" />
+            <TextView
+                android:id="@+id/widget_bat_l"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:text="--%"
+                android:textStyle="bold"
+                android:maxLines="1"
+                android:autoSizeTextType="uniform"
+                android:autoSizeMinTextSize="11sp"
+                android:autoSizeMaxTextSize="16sp"
+                android:autoSizeStepGranularity="1sp"
+                android:textColor="@android:color/system_neutral1_50" />
+        </LinearLayout>
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:layout_marginStart="6dp"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:paddingHorizontal="6dp"
+            android:paddingVertical="4dp"
+            android:background="@drawable/widget_bat_card">
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="右耳"
+                android:textSize="10sp"
+                android:maxLines="1"
+                android:includeFontPadding="false"
+                android:textColor="@android:color/system_neutral1_300" />
+            <TextView
+                android:id="@+id/widget_bat_r"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:text="--%"
+                android:textStyle="bold"
+                android:maxLines="1"
+                android:autoSizeTextType="uniform"
+                android:autoSizeMinTextSize="11sp"
+                android:autoSizeMaxTextSize="16sp"
+                android:autoSizeStepGranularity="1sp"
+                android:textColor="@android:color/system_neutral1_50" />
+        </LinearLayout>
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:layout_marginStart="6dp"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:paddingHorizontal="6dp"
+            android:paddingVertical="4dp"
+            android:background="@drawable/widget_bat_card">
+            <TextView
+                android:id="@+id/widget_bat_case_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="充电盒"
+                android:textSize="10sp"
+                android:maxLines="1"
+                android:ellipsize="end"
+                android:includeFontPadding="false"
+                android:textColor="@android:color/system_neutral1_300" />
+            <TextView
+                android:id="@+id/widget_bat_case"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:text="--%"
+                android:textStyle="bold"
+                android:maxLines="1"
+                android:autoSizeTextType="uniform"
+                android:autoSizeMinTextSize="11sp"
+                android:autoSizeMaxTextSize="16sp"
+                android:autoSizeStepGranularity="1sp"
+                android:textColor="@android:color/system_neutral1_50" />
+        </LinearLayout>
+    </LinearLayout>
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="32dp"
+        android:layout_marginTop="7dp"
         android:orientation="horizontal">
         <TextView
             android:id="@+id/widget_anc_on"
             android:layout_width="0dp"
-            android:layout_height="40dp"
+            android:layout_height="match_parent"
             android:layout_weight="1"
             android:gravity="center"
+            android:paddingHorizontal="4dp"
             android:text="降噪"
-            android:textSize="14sp"
             android:textStyle="bold"
             android:maxLines="1"
+            android:autoSizeTextType="uniform"
+            android:autoSizeMinTextSize="10sp"
+            android:autoSizeMaxTextSize="13sp"
+            android:autoSizeStepGranularity="1sp"
             android:background="@drawable/widget_btn"
             android:textColor="@android:color/system_neutral1_50" />
         <TextView
             android:id="@+id/widget_anc_off"
             android:layout_width="0dp"
-            android:layout_height="40dp"
+            android:layout_height="match_parent"
             android:layout_weight="1"
             android:layout_marginStart="8dp"
             android:gravity="center"
+            android:paddingHorizontal="4dp"
             android:text="关闭"
-            android:textSize="14sp"
             android:textStyle="bold"
             android:maxLines="1"
+            android:autoSizeTextType="uniform"
+            android:autoSizeMinTextSize="10sp"
+            android:autoSizeMaxTextSize="13sp"
+            android:autoSizeStepGranularity="1sp"
             android:background="@drawable/widget_btn"
             android:textColor="@android:color/system_neutral1_50" />
         <TextView
             android:id="@+id/widget_anc_trans"
             android:layout_width="0dp"
-            android:layout_height="40dp"
+            android:layout_height="match_parent"
             android:layout_weight="1"
             android:layout_marginStart="8dp"
             android:gravity="center"
+            android:paddingHorizontal="4dp"
             android:text="通透"
-            android:textSize="14sp"
             android:textStyle="bold"
             android:maxLines="1"
+            android:autoSizeTextType="uniform"
+            android:autoSizeMinTextSize="10sp"
+            android:autoSizeMaxTextSize="13sp"
+            android:autoSizeStepGranularity="1sp"
             android:background="@drawable/widget_btn"
             android:textColor="@android:color/system_neutral1_50" />
     </LinearLayout>

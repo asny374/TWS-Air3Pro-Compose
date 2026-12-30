@@ -217,4 +217,62 @@ class UsageTrackerTest {
         assertEquals(60L, d29!!.disAncMsR[2])
         assertEquals(0L, d29.eCaseAt)
     }
+
+    @Test
+    fun standbyDetectionPausesTimerOnInCaseChargingOffEarAndDeadLink() {
+        // 1. 链路不可用 -> 链路待机
+        val dead = UsageTracker.evaluateStandby(
+            usable = false, batL = 80, batR = 80, chargeBits = 0, wearRaw = 3, wearMonitor = 1
+        )
+        assertTrue(dead.first)
+        assertEquals("链路待机", dead.second)
+
+        // 2. 在线双耳均充电 -> 盒内充电
+        val bothChg = UsageTracker.evaluateStandby(
+            usable = true, batL = 80, batR = 85, chargeBits = 0x03, wearRaw = -1, wearMonitor = -1
+        )
+        assertTrue(bothChg.first)
+        assertEquals("盒内充电", bothChg.second)
+
+        // 3. 单耳在线且正在充电（另一耳未连接 -1）-> 盒内充电
+        val singleChg = UsageTracker.evaluateStandby(
+            usable = true, batL = 80, batR = -1, chargeBits = 0x01, wearRaw = -1, wearMonitor = -1
+        )
+        assertTrue(singleChg.first)
+        assertEquals("盒内充电", singleChg.second)
+
+        // 4. 左耳充电但右耳在用 -> 非待机
+        val oneUsed = UsageTracker.evaluateStandby(
+            usable = true, batL = 80, batR = 80, chargeBits = 0x01, wearRaw = 2, wearMonitor = 1
+        )
+        assertFalse(oneUsed.first)
+
+        // 5. 入耳检测未关闭且 wearRaw == 0 -> 离耳待机
+        val offEar = UsageTracker.evaluateStandby(
+            usable = true, batL = 80, batR = 80, chargeBits = 0, wearRaw = 0, wearMonitor = 1
+        )
+        assertTrue(offEar.first)
+        assertEquals("离耳待机", offEar.second)
+
+        // 6. 入耳检测关闭（wearMonitor == 0）时 wearRaw == 0 不应误判待机
+        val wearOff = UsageTracker.evaluateStandby(
+            usable = true, batL = 80, batR = 80, chargeBits = 0, wearRaw = 0, wearMonitor = 0
+        )
+        assertFalse(wearOff.first)
+
+        // 7. 进入待机后 durationMs 与 totalAncMs 均冻结，不再随墙钟增长
+        val s = UsageTracker.Session(
+            start = 10_000L,
+            end = 0L,
+            activeMs = 60_000L,
+            segStart = 100_000L,
+            ancMs = longArrayOf(30_000L, 0L, 0L),
+            ancSegStart = 100_000L,
+            ancSegMode = 0,
+            inStandby = true,
+            standbyReason = "离耳待机"
+        )
+        assertEquals(60_000L, s.durationMs(now = 500_000L))
+        assertEquals(30_000L, s.totalAncMs(mode = 0, now = 500_000L))
+    }
 }
