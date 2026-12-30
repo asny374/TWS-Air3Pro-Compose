@@ -372,6 +372,8 @@ class GaiaClient private constructor(context: Context) {
     @Volatile private var lastConfirmedNoiseMode = -1
     @Volatile private var lastConfirmedAncLevel = -1
     @Volatile private var lastSavedCacheSig = ""
+    @Volatile private var lastStandbyFlag = false
+    @Volatile private var lastWakeSyncAt = 0L
 
     private val seenDeviceNames = LinkedHashSet<String>()
     private val seenMacs = LinkedHashSet<String>()
@@ -406,6 +408,24 @@ class GaiaClient private constructor(context: Context) {
             }
         } catch (e: Exception) {
             log("GaiaClient 动态蓝牙接收器注册失败: $e")
+        }
+        try {
+            val pf = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            }
+            val pRecv = object : BroadcastReceiver() {
+                override fun onReceive(c: Context, i: Intent) = handlePowerIntent(i)
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                ctx.registerReceiver(pRecv, pf, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                ctx.registerReceiver(pRecv, pf)
+            }
+        } catch (e: Exception) {
+            log("GaiaClient 亮屏/省电接收器注册失败: $e")
         }
     }
 
@@ -489,6 +509,153 @@ class GaiaClient private constructor(context: Context) {
     fun setFramePolicy(p: Int) = prefs.edit().putInt("framePolicy", p).apply()
     fun fgService(): Boolean = prefs.getBoolean("fgService", true)
     fun setFgService(b: Boolean) = prefs.edit().putBoolean("fgService", b).apply()
+    fun autoPowerSave(): Boolean = prefs.getBoolean("autoPowerSave", true)
+
+    fun setAutoPowerSave(b: Boolean) {
+        prefs.edit().putBoolean("autoPowerSave", b).apply()
+        onPowerConditionsChanged(if (b) "开启后台自动省电" else "关闭后台自动省电")
+    }
+
+    fun isSystemPowerSave(): Boolean = try {
+        ctx.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
+    } catch (_: Exception) {
+        false
+    }
+
+    internal fun currentPowerDecision(
+        hasWidgets: Boolean = TwsWidget.hasActiveWidgets(ctx)
+    ): BackgroundPowerPolicy.Decision {
+        val s = st
+        val standby = UsageTracker.evaluateStandby(
+            usable = s.usable,
+            batL = s.batL,
+            batR = s.batR,
+            chargeBits = s.chargeBits,
+            wearRaw = s.wearRaw,
+            wearMonitor = s.wearMonitor
+        ).first
+        return BackgroundPowerPolicy.evaluate(
+            BackgroundPowerPolicy.Input(
+                connected = s.connected,
+                usable = s.usable,
+                appForeground = appForeground,
+                screenOn = screenOn(),
+                hasWidgets = hasWidgets,
+                autoPowerSave = autoPowerSave(),
+                systemPowerSave = isSystemPowerSave(),
+                earbudStandby = standby,
+                devCustomWidgetMs = RefreshCfg.customWidgetMs(ctx)
+            )
+        )
+    }
+
+    fun isDeepPowerSave(): Boolean = currentPowerDecision().heartbeatDeepSleep
+
+    fun widgetSyncIntervalMs(hasWidgets: Boolean = true): Long =
+        currentPowerDecision(hasWidgets = hasWidgets).widgetSyncIntervalMs
+
+    fun powerPolicySummary(): String = currentPowerDecision().label()
+
+    private fun handlePowerIntent(i: Intent) {
+        when (i.action) {
+            Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> onScreenWake(i.action.orEmpty())
+            Intent.ACTION_SCREEN_OFF -> onPowerConditionsChanged("息屏")
+            PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> onPowerConditionsChanged("系统省电模式变更")
+        }
+    }
+
+    private fun onScreenWake(source: String) {
+        if (!hasBtConnectPermission() || !isBluetoothEnabled()) {
+            TwsWidget.refreshImmediate(ctx)
+            return
+        }
+        val now = System.currentTimeMillis()
+        val s = st
+        if (s.usable) {
+            val gen = reconnectGen.get()
+            startHeartbeat(gen, resetFails = false)
+            startBatPoll(gen)
+            val shouldSync = BackgroundPowerPolicy.shouldImmediateSyncOnWake(
+                now = now,
+                usable = true,
+                lastRxAt = s.lastRxAt,
+                ancConfirmedAt = s.ancConfirmedAt
+            )
+            if (shouldSync && now - lastWakeSyncAt >= 1_500L) {
+                lastWakeSyncAt = now
+                log("亮屏/解锁即时同步状态（$source）")
+                sendForce(519)
+                sendForce(560)
+                if (s.wearMonitor != 0) send(27, 525, ByteArray(0))
+            }
+            TwsWidget.refreshImmediate(ctx)
+            return
+        }
+        if (!s.connected && !s.connecting && !isManualDisconnect() && fgService()) {
+            val online = synchronized(this) {
+                resolveLastDeviceLocked()?.let { probeDeviceAclConnected(it) == true } == true
+            }
+            if (online) {
+                requestAutoConnect("亮屏/小部件自动同步", allowCooldownRelease = true, interruptBackoff = true)
+            }
+        }
+        TwsWidget.refreshImmediate(ctx)
+    }
+
+    /** 电源/屏幕/待机/前后台状态变化时动态切换省电档位：息屏即停小部件轮询与高频心跳，亮屏立即恢复。 */
+    private fun onPowerConditionsChanged(why: String) {
+        val dec = currentPowerDecision()
+        log("后台省电策略更新（$why）：${dec.label()}")
+        val gen = reconnectGen.get()
+        if (st.connected && st.handshakeOk && !isManualDisconnect()) {
+            startHeartbeat(gen, resetFails = false)
+            startBatPoll(gen)
+        } else {
+            batPollJob?.cancel()
+        }
+        if (dec.widgetSyncIntervalMs <= 0L) {
+            TwsWidget.pausePeriodicRefresh()
+        } else {
+            TwsWidget.refreshImmediate(ctx)
+        }
+    }
+
+    /** 小部件亮屏周期刷新回调：超过 10s 未收到实时帧时主动拉取最新电量与降噪。 */
+    fun onWidgetPeriodicSync(): Boolean {
+        val dec = currentPowerDecision(hasWidgets = true)
+        if (dec.widgetSyncIntervalMs <= 0L) return false
+        val s = st
+        val now = System.currentTimeMillis()
+        if (BackgroundPowerPolicy.shouldPollHardwareOnTick(now, s.usable, s.lastRxAt)) {
+            send(27, 519, ByteArray(0))
+            if (s.ancConfirmedAt <= 0L || now - s.ancConfirmedAt >= 60_000L) {
+                send(27, 560, ByteArray(0))
+            }
+        }
+        return true
+    }
+
+    /** 小部件主动可见/更新（如刚添加到桌面或调整尺寸）时立刻同步硬件状态。 */
+    fun onWidgetVisibleSync() {
+        val s = st
+        val now = System.currentTimeMillis()
+        if (s.usable) {
+            if (BackgroundPowerPolicy.shouldImmediateSyncOnWake(now, true, s.lastRxAt, s.ancConfirmedAt)) {
+                sendForce(519)
+                sendForce(560)
+            }
+        } else if (!s.connected && !s.connecting && !isManualDisconnect() &&
+            fgService() && hasBtConnectPermission() && isBluetoothEnabled()
+        ) {
+            val online = synchronized(this) {
+                resolveLastDeviceLocked()?.let { probeDeviceAclConnected(it) == true } == true
+            }
+            if (online) {
+                requestAutoConnect("小部件刷新同步", allowCooldownRelease = true, interruptBackoff = true)
+            }
+        }
+    }
+
     fun lastMac(): String = prefs.getString("lastMac", "").orEmpty()
     fun devMode(): Boolean = prefs.getBoolean("devMode", false)
 
@@ -533,8 +700,8 @@ class GaiaClient private constructor(context: Context) {
         notifyWidget()
     }
 
-    private fun notifyWidget() {
-        TwsWidget.refreshThrottled(ctx)
+    private fun notifyWidget(immediate: Boolean = false) {
+        if (immediate) TwsWidget.refreshImmediate(ctx) else TwsWidget.refreshThrottled(ctx)
     }
 
     fun log(s: String) {
@@ -765,7 +932,11 @@ class GaiaClient private constructor(context: Context) {
     fun setForeground(fg: Boolean) {
         val was = appForeground
         appForeground = fg
-        if (fg && !was) onForegroundResume()
+        if (fg && !was) {
+            onForegroundResume()
+        } else if (!fg && was) {
+            onPowerConditionsChanged("退至后台")
+        }
     }
 
     fun onForegroundResume() {
@@ -831,7 +1002,7 @@ class GaiaClient private constructor(context: Context) {
                 }
                 stopForegroundService()
                 log("系统蓝牙已关闭，暂停连接且不消耗重连预算")
-                notifyWidget()
+                notifyWidget(immediate = true)
             } else if (state == BluetoothAdapter.STATE_ON) {
                 synchronized(this) {
                     if (!st.connected && !st.connecting && !st.reconnecting && st.statusText == "蓝牙已关闭") {
@@ -1100,24 +1271,26 @@ class GaiaClient private constructor(context: Context) {
     private fun startBatPoll(gen: Int) {
         batPollJob?.cancel()
         if (RefreshCfg.batPollSec(ctx) <= 0) return
+        if (!currentPowerDecision().allowBatPoll) return
         batPollJob = scope.launch {
             while (isActive && gen == reconnectGen.get() && usable() && !isManualDisconnect()) {
                 val sec = RefreshCfg.batPollSec(ctx)
-                if (sec <= 0) return@launch
+                if (sec <= 0 || !currentPowerDecision().allowBatPoll) return@launch
                 delay(sec * 1000L)
-                if (gen != reconnectGen.get() || !usable()) return@launch
+                if (gen != reconnectGen.get() || !usable() || !currentPowerDecision().allowBatPoll) return@launch
                 send(27, 519, ByteArray(0))
             }
         }
     }
 
-    /** 自适应退避心跳（条目 2）：不 5s 硬唤醒；探活（含发送失败）按 30s->60s->120s（后台 60s->120s->240s）退避并记录日志，连续3次失败判死。 */
+    /** 自适应退避心跳（条目 2 + 后台自动省电）：息屏/耳机待机/系统省电自动进入深度退避（120s检查/360s探活），亮屏即时恢复。 */
     private fun startHeartbeat(gen: Int, resetFails: Boolean = true) {
         heartbeatJob?.cancel()
         if (resetFails) heartbeatPolicy.onValidRx()
         heartbeatJob = scope.launch {
             while (isActive && gen == reconnectGen.get() && st.connected && st.handshakeOk && !isManualDisconnect()) {
                 val background = !appForeground || !screenOn()
+                val deepPowerSave = currentPowerDecision().heartbeatDeepSleep
                 val now = System.currentTimeMillis()
                 if (writeInProgressSince > 0L && now - writeInProgressSince > 10_000L) {
                     log("发送阻塞超过10s，判定链路卡死")
@@ -1126,7 +1299,7 @@ class GaiaClient private constructor(context: Context) {
                 }
                 val action = synchronized(this@GaiaClient) {
                     if (!isActive || gen != reconnectGen.get()) return@launch
-                    heartbeatPolicy.evaluate(now, st.lastRxAt, background)
+                    heartbeatPolicy.evaluate(now, st.lastRxAt, background, deepPowerSave)
                 }
                 when (action) {
                     is HeartbeatBackoffPolicy.Action.Sleep -> {
@@ -1138,13 +1311,13 @@ class GaiaClient private constructor(context: Context) {
                         val sent = sendForce(519)
                         if (!sent) {
                             val failAction = synchronized(this@GaiaClient) {
-                                heartbeatPolicy.onProbeSendFailed(System.currentTimeMillis(), background)
+                                heartbeatPolicy.onProbeSendFailed(System.currentTimeMillis(), background, deepPowerSave)
                             }
                             when (failAction) {
                                 is HeartbeatBackoffPolicy.Action.MarkUnresponsive -> {
                                     _state.update { it.copy(linkAlive = false) }
                                     log("心跳探活发送失败（第 ${failAction.failCount} 次），退避 ${failAction.nextBackoffMs / 1000}s 后再探")
-                                    notifyWidget()
+                                    notifyWidget(immediate = true)
                                     delay(failAction.nextBackoffMs)
                                 }
                                 is HeartbeatBackoffPolicy.Action.DeclareDead -> {
@@ -1163,7 +1336,7 @@ class GaiaClient private constructor(context: Context) {
                         _state.update { it.copy(linkAlive = false) }
                         syncUsageStandby(_state.value)
                         log("心跳探活无响应（第 ${action.failCount} 次失败），退避 ${action.nextBackoffMs / 1000}s 后再探")
-                        notifyWidget()
+                        notifyWidget(immediate = true)
                         delay(action.nextBackoffMs)
                     }
                     is HeartbeatBackoffPolicy.Action.DeclareDead -> {
@@ -1247,7 +1420,7 @@ class GaiaClient private constructor(context: Context) {
                 )
             }
         }
-        notifyWidget()
+        notifyWidget(immediate = true)
         ensureForegroundService(if (byUser) "主人点连接" else "自动/ACL连接")
 
         Thread({
@@ -1467,7 +1640,7 @@ class GaiaClient private constructor(context: Context) {
         }
         stopForegroundService()
         log("手动断开，自动重连已取消")
-        notifyWidget()
+        notifyWidget(immediate = true)
         return was
     }
 
@@ -1517,7 +1690,7 @@ class GaiaClient private constructor(context: Context) {
         }
         val clean = closeOk && socket == null && connectingSocket == null && (rt == null || !rt.isAlive)
         log(if (clean) "手动断开已确认（套接字与读线程已退出）" else "手动断开未完全确认（套接字或读线程退出超时）")
-        notifyWidget()
+        notifyWidget(immediate = true)
         if (clean) Result.success(Unit)
         else Result.failure(IllegalStateException("底层蓝牙连接未完全释放"))
     }
@@ -1553,7 +1726,7 @@ class GaiaClient private constructor(context: Context) {
         }
         stopForegroundService()
         log("静默释放连接（$reason），保留下次自动重连")
-        notifyWidget()
+        notifyWidget(immediate = true)
     }
 
     private fun scheduleReconnectOrFail(failText: String, expectGen: Int) {
@@ -1804,17 +1977,17 @@ class GaiaClient private constructor(context: Context) {
         val gen = reconnectGen.get()
         widgetAncJob?.cancel()
         _state.update { it.copy(widgetAncHint = "切换中…") }
-        notifyWidget()
+        notifyWidget(immediate = true)
         widgetAncJob = scope.launch {
             val writeRes = sendAwaitWrite(27, 304, byteArrayOf(mode.toByte(), level.toByte(), 0), forceQuery = false)
             if (writeRes.isFailure) {
                 if (gen == reconnectGen.get()) {
                     _state.update { it.copy(widgetAncHint = "切换失败") }
-                    notifyWidget()
+                    notifyWidget(immediate = true)
                     delay(2500L)
                     if (gen == reconnectGen.get() && st.widgetAncHint == "切换失败") {
                         _state.update { it.copy(widgetAncHint = "") }
-                        notifyWidget()
+                        notifyWidget(immediate = true)
                     }
                 }
                 return@launch
@@ -1828,7 +2001,7 @@ class GaiaClient private constructor(context: Context) {
                     (mode != 0 || nowSt.ancLevel == level)
                 if (confirmed) {
                     _state.update { it.copy(widgetAncHint = "") }
-                    notifyWidget()
+                    notifyWidget(immediate = true)
                     return@launch
                 }
                 if (!probed && deadline - System.currentTimeMillis() <= 2100L) {
@@ -1840,11 +2013,11 @@ class GaiaClient private constructor(context: Context) {
             if (gen == reconnectGen.get()) {
                 if (usable()) sendForce(560)
                 _state.update { it.copy(widgetAncHint = "切换失败") }
-                notifyWidget()
+                notifyWidget(immediate = true)
                 delay(2500L)
                 if (gen == reconnectGen.get() && st.widgetAncHint == "切换失败") {
                     _state.update { it.copy(widgetAncHint = "") }
-                    notifyWidget()
+                    notifyWidget(immediate = true)
                 }
             }
         }
@@ -2030,8 +2203,10 @@ class GaiaClient private constructor(context: Context) {
     private fun handle(gen: Int, ver: Int, vendor: Int, rawCmd: Int, p: ByteArray, frame: ByteArray) {
         var deadReason: String? = null
         var shouldNotifyWidget = false
+        var immediateWidget = false
         var respEvent: GaiaResponse? = null
         var firstHandshake = false
+        var standbyChanged = false
 
         synchronized(this) {
             if (gen != reconnectGen.get()) return
@@ -2167,13 +2342,17 @@ class GaiaClient private constructor(context: Context) {
                         }
                     }
                     shouldNotifyWidget = true
+                    immediateWidget = true
                 }
             } else if (vendor == 27) {
                 // 有效的错误响应也代表链路存活，不能稍后再报「无回包」。
                 heartbeatPolicy.onValidRx()
                 val wasUnresponsive = !st.linkAlive
                 _state.update { it.copy(lastRxAt = now, linkAlive = true) }
-                if (wasUnresponsive) syncUsageStandby(_state.value)
+                if (wasUnresponsive) {
+                    standbyChanged = syncUsageStandby(_state.value) || standbyChanged
+                    immediateWidget = true
+                }
                 if (resp) {
                     lastRespAt[cmd] = now
                     if (cmd == 581 || cmd == 521) {
@@ -2198,7 +2377,13 @@ class GaiaClient private constructor(context: Context) {
                     log("  状态字=$status（失败，不解析覆盖状态）")
                     if (retryV3) log("协议版本协商：v4 查询连续失败，按设备降级到 v3 后重查 cmd=$cmd")
                 } else {
-                    applyVendor27FrameLocked(cmd, p, now)
+                    if (applyVendor27FrameLocked(cmd, p, now)) {
+                        standbyChanged = true
+                    }
+                    // 电量(519)、降噪(560)、佩戴(525)、盒事件(629) 均属于桌面小部件即时可见核心状态，零延迟推送
+                    if (cmd == 519 || cmd == 560 || cmd == 525 || cmd == 629) {
+                        immediateWidget = true
+                    }
                 }
                 if (!retryV3 || !sendForce(cmd)) {
                     respEvent = GaiaResponse(mappedCmd, resp, status, gen, now, subCmd = sub)
@@ -2210,11 +2395,12 @@ class GaiaClient private constructor(context: Context) {
         // 所有外部回调/小部件 IPC/FGS 均在释放锁后执行，避免阻塞蓝牙读线程
         if (firstHandshake) ensureForegroundService("握手完成")
         if (respEvent != null) _responses.tryEmit(respEvent!!)
-        if (shouldNotifyWidget) notifyWidget()
+        if (standbyChanged) onPowerConditionsChanged("耳机待机状态变化")
+        if (shouldNotifyWidget) notifyWidget(immediate = immediateWidget || standbyChanged)
         if (deadReason != null) onLinkDead(deadReason!!, gen)
     }
 
-    private fun syncUsageStandby(s: GaiaState) {
+    private fun syncUsageStandby(s: GaiaState): Boolean {
         val (standby, reason) = UsageTracker.evaluateStandby(
             usable = s.usable,
             batL = s.batL,
@@ -2224,9 +2410,13 @@ class GaiaClient private constructor(context: Context) {
             wearMonitor = s.wearMonitor
         )
         UsageTracker.onStandbyChanged(ctx, standby, reason)
+        val changed = standby != lastStandbyFlag
+        lastStandbyFlag = standby
+        return changed
     }
 
-    private fun applyVendor27FrameLocked(cmd: Int, p: ByteArray, now: Long) {
+    private fun applyVendor27FrameLocked(cmd: Int, p: ByteArray, now: Long): Boolean {
+        var standbyChanged = false
         when (cmd) {
             519 -> if (p.size >= 4) {
                 val l = u(p, 1)
@@ -2248,7 +2438,7 @@ class GaiaClient private constructor(context: Context) {
                 }
                 _state.value = next
                 saveCache(next)
-                syncUsageStandby(next)
+                standbyChanged = syncUsageStandby(next)
                 UsageTracker.onBattery(
                     ctx, next.batL, next.batR,
                     if (caseLive) next.batCase else -1,
@@ -2260,7 +2450,7 @@ class GaiaClient private constructor(context: Context) {
                 if (w != st.wearRaw) {
                     val next = _state.value.copy(wearRaw = w)
                     _state.value = next
-                    syncUsageStandby(next)
+                    standbyChanged = syncUsageStandby(next)
                     sendForce(519) // 佩戴/入盒状态变化强制查电量，不被 2s 去重吞掉
                 }
             }
@@ -2331,7 +2521,7 @@ class GaiaClient private constructor(context: Context) {
             515 -> if (p.size >= 2) {
                 val next = _state.value.copy(wearMonitor = bin(p, 1), wearMonitorConfirmedAt = now)
                 _state.value = next
-                syncUsageStandby(next)
+                standbyChanged = syncUsageStandby(next)
             }
             259 -> sendForce(515)
             523 -> if (p.size >= 2) _state.update { it.copy(autoPlay = bin(p, 1)) }
@@ -2389,6 +2579,7 @@ class GaiaClient private constructor(context: Context) {
                 send(27, 548, byteArrayOf(0))
             }
         }
+        return standbyChanged
     }
 
     private fun parseVersionLocked(cmd: Int, p: ByteArray) {

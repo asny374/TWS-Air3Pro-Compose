@@ -257,16 +257,25 @@ internal class HeartbeatBackoffPolicy {
         const val PROBE_ACK_WINDOW_MS = 5_000L
         val FG_PROBE_BACKOFF_MS = longArrayOf(30_000L, 60_000L, 120_000L)
         val BG_PROBE_BACKOFF_MS = longArrayOf(60_000L, 120_000L, 240_000L)
+        val DEEP_PROBE_BACKOFF_MS = longArrayOf(120_000L, 240_000L, 360_000L)
 
-        fun checkIntervalMs(background: Boolean): Long =
-            if (background) 60_000L else 15_000L
+        fun checkIntervalMs(background: Boolean, deepPowerSave: Boolean = false): Long = when {
+            background && deepPowerSave -> 120_000L
+            background -> 60_000L
+            else -> 15_000L
+        }
 
-        fun probeIdleThresholdMs(background: Boolean): Long =
-            if (background) 180_000L else 45_000L
+        fun probeIdleThresholdMs(background: Boolean, deepPowerSave: Boolean = false): Long = when {
+            background && deepPowerSave -> 360_000L
+            background -> 180_000L
+            else -> 45_000L
+        }
 
         // 空闲阈值可能刚好落在两次检查之间，再为探活回包保留一个窗口。
-        fun rxFreshWindowMs(background: Boolean): Long =
-            probeIdleThresholdMs(background) + checkIntervalMs(background) + PROBE_ACK_WINDOW_MS
+        fun rxFreshWindowMs(background: Boolean, deepPowerSave: Boolean = false): Long =
+            probeIdleThresholdMs(background, deepPowerSave) +
+                checkIntervalMs(background, deepPowerSave) +
+                PROBE_ACK_WINDOW_MS
     }
 
     sealed class Action {
@@ -290,13 +299,13 @@ internal class HeartbeatBackoffPolicy {
     }
 
     /** 发送探活帧本身失败（如队列满/套接字失效）时，立即按一次探活失败处理。 */
-    fun onProbeSendFailed(now: Long, background: Boolean): Action {
+    fun onProbeSendFailed(now: Long, background: Boolean, deepPowerSave: Boolean = false): Action {
         consecutiveProbeFails++
         probeSentAt = 0L
         if (consecutiveProbeFails >= MAX_PROBE_FAILS) {
             return Action.DeclareDead("心跳探活发送连续 $consecutiveProbeFails 次失败")
         }
-        val backoff = currentBackoffMs(background, consecutiveProbeFails - 1)
+        val backoff = currentBackoffMs(background, consecutiveProbeFails - 1, deepPowerSave)
         nextAllowedProbeAt = now + backoff
         return Action.MarkUnresponsive(consecutiveProbeFails, backoff)
     }
@@ -309,13 +318,21 @@ internal class HeartbeatBackoffPolicy {
         return true
     }
 
-    fun currentBackoffMs(background: Boolean, failCount: Int = consecutiveProbeFails): Long {
-        val table = if (background) BG_PROBE_BACKOFF_MS else FG_PROBE_BACKOFF_MS
+    fun currentBackoffMs(
+        background: Boolean,
+        failCount: Int = consecutiveProbeFails,
+        deepPowerSave: Boolean = false
+    ): Long {
+        val table = when {
+            background && deepPowerSave -> DEEP_PROBE_BACKOFF_MS
+            background -> BG_PROBE_BACKOFF_MS
+            else -> FG_PROBE_BACKOFF_MS
+        }
         val idx = failCount.coerceIn(0, table.lastIndex)
         return table[idx]
     }
 
-    fun evaluate(now: Long, lastRxAt: Long, background: Boolean): Action {
+    fun evaluate(now: Long, lastRxAt: Long, background: Boolean, deepPowerSave: Boolean = false): Action {
         // 1. 刚发过探活且已超过 5s 回包窗口仍未收到任何有效帧 -> 探活失败并进入递增退避
         if (probeSentAt > 0L && lastRxAt < probeSentAt && now - probeSentAt >= PROBE_ACK_WINDOW_MS) {
             consecutiveProbeFails++
@@ -323,7 +340,7 @@ internal class HeartbeatBackoffPolicy {
             if (consecutiveProbeFails >= MAX_PROBE_FAILS) {
                 return Action.DeclareDead("心跳探活连续 $consecutiveProbeFails 次无响应")
             }
-            val backoff = currentBackoffMs(background, consecutiveProbeFails - 1)
+            val backoff = currentBackoffMs(background, consecutiveProbeFails - 1, deepPowerSave)
             nextAllowedProbeAt = now + backoff
             return Action.MarkUnresponsive(consecutiveProbeFails, backoff)
         }
@@ -334,17 +351,18 @@ internal class HeartbeatBackoffPolicy {
         }
         // 3. 超过空闲阈值且退避期已过 -> 发起探活
         val idle = now - lastRxAt
-        val threshold = probeIdleThresholdMs(background)
+        val threshold = probeIdleThresholdMs(background, deepPowerSave)
         if (idle >= threshold && now >= nextAllowedProbeAt) {
             probeSentAt = now
-            val nextBackoff = currentBackoffMs(background, consecutiveProbeFails)
+            val nextBackoff = currentBackoffMs(background, consecutiveProbeFails, deepPowerSave)
             return Action.SendProbe(consecutiveProbeFails + 1, nextBackoff)
         }
         // 4. 计算下一次唤醒时间（不低于基础检查间隔，且至少 15s，杜绝 5s 硬唤醒）
+        val checkInterval = checkIntervalMs(background, deepPowerSave)
         val waitForNext = if (nextAllowedProbeAt > now) {
-            maxOf(checkIntervalMs(background), nextAllowedProbeAt - now)
+            maxOf(checkInterval, nextAllowedProbeAt - now)
         } else {
-            checkIntervalMs(background)
+            checkInterval
         }
         return Action.Sleep(waitForNext)
     }

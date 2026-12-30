@@ -56,6 +56,7 @@ data class MainUiState(
     val devEntryRevealed: Boolean = false,
     val logEnabled: Boolean = false,
     val fgService: Boolean = true,
+    val autoPowerSave: Boolean = true,
     val framePolicy: Int = 0,
     val pendingKeys: Set<String> = emptySet(),
     val dualPendingMac: String = "",
@@ -87,6 +88,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             devMode = gaia.devMode(),
             logEnabled = gaia.logEnabled(),
             fgService = gaia.fgService(),
+            autoPowerSave = gaia.autoPowerSave(),
             framePolicy = gaia.framePolicy()
         )
     )
@@ -1093,6 +1095,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             gaia.stopForegroundService()
         }
         showFeedback("前台服务保连接${if (enabled) "已开启" else "已关闭"}", toastToo = true)
+    }
+
+    fun setAutoPowerSave(enabled: Boolean) {
+        gaia.setAutoPowerSave(enabled)
+        _uiState.update { it.copy(autoPowerSave = enabled, statsVersion = it.statsVersion + 1) }
+        showFeedback(
+            if (enabled) "后台自动省电策略已开启（息屏/待机自动降频）"
+            else "后台自动省电策略已关闭（小部件将保持高频同步）",
+            toastToo = true
+        )
     }
 
     fun toggleRedactLog() = _uiState.update { it.copy(redactLog = !it.redactLog) }

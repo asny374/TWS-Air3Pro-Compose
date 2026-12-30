@@ -36,8 +36,13 @@ object RefreshCfg {
             .apply()
     }
 
-    fun widgetSec(ctx: Context): Int = get(ctx, K_WIDGET, 300, 30, 1800)
-    fun throttleMs(ctx: Context): Int = get(ctx, K_THROTTLE, 800, 0, 5000)
+    fun widgetSec(ctx: Context): Int = get(ctx, K_WIDGET, 30, 15, 1800)
+    fun customWidgetMs(ctx: Context): Long =
+        if (dev(ctx) && prefs(ctx).contains(K_WIDGET)) {
+            prefs(ctx).getInt(K_WIDGET, 30).coerceIn(15, 1800) * 1000L
+        } else 0L
+
+    fun throttleMs(ctx: Context): Int = get(ctx, K_THROTTLE, 200, 0, 5000)
     fun batchMs(ctx: Context): Int = get(ctx, K_BATCH, 0, 0, 500)
     fun batPollSec(ctx: Context): Int {
         val v = get(ctx, K_BATPOLL, 0, 0, 600)

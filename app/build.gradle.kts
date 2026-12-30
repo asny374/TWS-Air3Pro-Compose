@@ -23,8 +23,8 @@ android {
         applicationId = "com.asny374.twsair3pro"
         minSdk = 31
         targetSdk = 35
-        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 5
-        versionName = System.getenv("VERSION_NAME") ?: "1.1.2"
+        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 6
+        versionName = System.getenv("VERSION_NAME") ?: "1.1.3"
     }
 
     signingConfigs {

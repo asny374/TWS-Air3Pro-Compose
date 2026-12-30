@@ -216,6 +216,20 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Spacer(Modifier.height(8.dp))
+            SettingSwitchRow(
+                label = "后台自动省电策略",
+                value = if (ui.autoPowerSave) 1 else 0,
+                onToggle = { vm.setAutoPowerSave(it == 1) }
+            )
+            val powerSummary = remember(ui.autoPowerSave, ui.statsVersion) {
+                vm.gaia.powerPolicySummary()
+            }
+            Text(
+                text = "亮屏看桌面时即时同步小部件（每 30 秒自动更新）；息屏、耳机待机或系统省电时自动暂停小部件轮询并拉长心跳。\n当前策略：$powerSummary",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             if (Build.VERSION.SDK_INT >= 33) {
                 Spacer(Modifier.height(8.dp))
                 Row(
@@ -297,10 +311,10 @@ fun SettingsScreen(
 
             val tick = ui.statsVersion
             SectionCard("自定义刷新参数") {
-                DevRefreshSlider(ctx, vm, tick, "状态变化节流间隔", RefreshCfg.K_THROTTLE, 800, 0, 5000, 100, "ms")
-                DevRefreshSlider(ctx, vm, tick, "小部件刷新间隔", RefreshCfg.K_WIDGET, 300, 30, 1800, 30, "秒")
+                DevRefreshSlider(ctx, vm, tick, "状态变化节流间隔", RefreshCfg.K_THROTTLE, 200, 0, 5000, 50, "ms")
+                DevRefreshSlider(ctx, vm, tick, "小部件刷新间隔", RefreshCfg.K_WIDGET, 30, 15, 1800, 15, "秒")
                 Text(
-                    text = "自定义间隔仅在应用进程运行时生效。进程被系统回收后，小部件会在系统下次更新时显示上次记录。",
+                    text = "关键状态（连接/电量/降噪/亮屏解锁）会零延迟即时推送到小部件；开启自动省电后，息屏时将自动暂停周期轮询。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

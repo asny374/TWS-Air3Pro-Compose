@@ -47,37 +47,75 @@ class TwsWidget : AppWidgetProvider() {
         @Volatile private var lastRefreshAt = 0L
         @Volatile private var refreshPending = false
         @Volatile private var scheduled = false
+        @Volatile private var scheduledPeriodMs = 0L
         private var scheduledRun: Runnable? = null
         private var pendingRun: Runnable? = null
+
+        fun hasActiveWidgets(ctx: Context): Boolean = try {
+            val mgr = AppWidgetManager.getInstance(ctx)
+            mgr.getAppWidgetIds(ComponentName(ctx, TwsWidget::class.java)).isNotEmpty()
+        } catch (_: Exception) {
+            false
+        }
+
+        @Synchronized
+        fun pausePeriodicRefresh() {
+            scheduledRun?.let { UI.removeCallbacks(it) }
+            scheduledRun = null
+            scheduled = false
+            scheduledPeriodMs = 0L
+        }
 
         @Synchronized
         fun onCfgChanged(ctx: Context) {
             scheduledRun?.let { UI.removeCallbacks(it) }
             pendingRun?.let { UI.removeCallbacks(it) }
             scheduled = false
+            scheduledPeriodMs = 0L
             refreshPending = false
             refreshNow(ctx)
         }
 
         @Synchronized
         private fun scheduleNext(ctx: Context) {
-            if (scheduled) return
+            val g = GaiaClient.peek()
+            val periodMs = g?.widgetSyncIntervalMs(hasWidgets = true) ?: 0L
+            if (periodMs <= 0L) {
+                // 未连接、息屏省电或无小部件时彻底挂起定时刷新（零后台唤醒）
+                pausePeriodicRefresh()
+                return
+            }
+            if (scheduled && scheduledPeriodMs == periodMs) return
+            scheduledRun?.let { UI.removeCallbacks(it) }
             scheduled = true
+            scheduledPeriodMs = periodMs
             val app = ctx.applicationContext
             val run = Runnable {
-                scheduled = false
+                synchronized(this@Companion) {
+                    scheduled = false
+                    scheduledPeriodMs = 0L
+                }
+                GaiaClient.peek()?.onWidgetPeriodicSync()
                 refreshNow(app)
             }
             scheduledRun = run
-            val periodSec = RefreshCfg.widgetSec(ctx).toLong()
-            UI.postDelayed(run, periodSec * 1000L)
+            UI.postDelayed(run, periodMs)
+        }
+
+        /** 关键状态变化（连接/电量/降噪/亮屏/按钮反馈）零延迟立即刷新，不被节流窗口拖慢。 */
+        @Synchronized
+        fun refreshImmediate(ctx: Context) {
+            pendingRun?.let { UI.removeCallbacks(it) }
+            pendingRun = null
+            refreshPending = false
+            refreshNow(ctx)
         }
 
         @Synchronized
         fun refreshThrottled(ctx: Context) {
             val throttle = RefreshCfg.throttleMs(ctx).toLong()
             val now = System.currentTimeMillis()
-            if (now - lastRefreshAt >= throttle) {
+            if (throttle <= 0L || now - lastRefreshAt >= throttle) {
                 refreshNow(ctx)
                 return
             }
@@ -85,7 +123,7 @@ class TwsWidget : AppWidgetProvider() {
             refreshPending = true
             val app = ctx.applicationContext
             val run = Runnable {
-                refreshPending = false
+                synchronized(this@Companion) { refreshPending = false }
                 refreshNow(app)
             }
             pendingRun = run
@@ -97,8 +135,11 @@ class TwsWidget : AppWidgetProvider() {
             try {
                 val mgr = AppWidgetManager.getInstance(ctx)
                 val ids = mgr.getAppWidgetIds(ComponentName(ctx, TwsWidget::class.java))
-                if (ids.isEmpty()) return
-                // 进程重建后，首次状态推送也能恢复定时刷新，无需等待系统 onUpdate。
+                if (ids.isEmpty()) {
+                    pausePeriodicRefresh()
+                    return
+                }
+                // 按后台省电策略决定是否安排下一次亮屏主动同步（息屏/断连自动停表）
                 scheduleNext(ctx)
                 val v = buildViews(ctx)
                 for (id in ids) mgr.updateAppWidget(id, v)
@@ -124,7 +165,10 @@ class TwsWidget : AppWidgetProvider() {
             if (g != null) {
                 val st = g.st
                 connected = st.usable
-                val rxFresh = st.isRxFresh(background = !g.isAppForeground())
+                val rxFresh = st.isRxFresh(
+                    background = !g.isAppForeground(),
+                    deepPowerSave = g.isDeepPowerSave()
+                )
                 status = if (st.connected && st.handshakeOk && !st.linkAlive) "链路无响应" else st.statusText
                 batL = st.batL
                 batR = st.batR
@@ -300,6 +344,12 @@ class TwsWidget : AppWidgetProvider() {
     }
 
     override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
+        val g = GaiaClient.peek()
+        if (g != null) {
+            g.onWidgetVisibleSync()
+        } else {
+            maybeWakeClientForWidget(ctx)
+        }
         val views = buildViews(ctx)
         for (id in ids) mgr.updateAppWidget(id, views)
         scheduleNext(ctx)
@@ -321,8 +371,33 @@ class TwsWidget : AppWidgetProvider() {
         id: Int,
         options: Bundle
     ) {
+        GaiaClient.peek()?.onWidgetVisibleSync()
         mgr.updateAppWidget(id, buildViews(ctx))
         scheduleNext(ctx)
+    }
+
+    private fun maybeWakeClientForWidget(ctx: Context) {
+        val p = ctx.applicationContext.getSharedPreferences("tws", Context.MODE_PRIVATE)
+        if (p.getBoolean("manualDisconnect", false) || !p.getBoolean("fgService", true)) return
+        val mac = p.getString("targetMac", "").orEmpty().ifBlank { p.getString("lastMac", "").orEmpty() }
+        if (mac.isBlank()) return
+        if (ctx.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return
+        val online = try {
+            val ad = ctx.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter
+            if (ad == null || !ad.isEnabled) false
+            else {
+                val dev = ad.getRemoteDevice(mac)
+                dev.bondState == android.bluetooth.BluetoothDevice.BOND_BONDED &&
+                    GaiaClient.probeDeviceAclConnected(dev) == true
+            }
+        } catch (_: Exception) {
+            false
+        }
+        if (online) {
+            GaiaClient.get(ctx).requestAutoConnect("小部件唤醒连接", allowCooldownRelease = true)
+        }
     }
 
     override fun onReceive(ctx: Context, intent: Intent) {

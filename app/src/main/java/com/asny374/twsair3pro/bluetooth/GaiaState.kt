@@ -113,15 +113,25 @@ data class GaiaState(
     /** 链路真正可用：已连接、握手通过且心跳判定链路仍存活（条目 8：不看 linkAlive 会装活）。 */
     val usable: Boolean get() = connected && handshakeOk && linkAlive
 
-    fun isRxFresh(now: Long = System.currentTimeMillis(), background: Boolean = false): Boolean =
-        rxFreshForMs(now, background) > 0L
+    fun isRxFresh(
+        now: Long = System.currentTimeMillis(),
+        background: Boolean = false,
+        deepPowerSave: Boolean = false
+    ): Boolean = rxFreshForMs(now, background, deepPowerSave) > 0L
 
     /** 返回距离收包状态过期的毫秒数，方便界面只在到期时重算。 */
-    internal fun rxFreshForMs(now: Long, background: Boolean = false): Long {
+    internal fun rxFreshForMs(
+        now: Long,
+        background: Boolean = false,
+        deepPowerSave: Boolean = false
+    ): Long {
         if (!usable || lastRxAt <= 0L || now < lastRxAt) return 0L
         // 从后台返回时允许立即探活完成，但探活本身不能让超过后台有效期的旧数据重新生效。
         val probing = lastProbeAt > lastRxAt && lastProbeAt <= now
-        val remaining = HeartbeatBackoffPolicy.rxFreshWindowMs(background || probing) - (now - lastRxAt) + 1L
+        val remaining = HeartbeatBackoffPolicy.rxFreshWindowMs(
+            background = background || probing,
+            deepPowerSave = deepPowerSave && !probing
+        ) - (now - lastRxAt) + 1L
         val limit = if (probing) {
             minOf(remaining, HeartbeatBackoffPolicy.PROBE_ACK_WINDOW_MS - (now - lastProbeAt))
         } else remaining
