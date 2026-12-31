@@ -102,7 +102,11 @@ fun SettingsScreen(
             onDismissRequest = { vm.dismissUpdateDialog() },
             title = { Text("发现新版本 v${rel.version}") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                // 标题和按钮由 AlertDialog 固定，只滚动正文，长更新说明在小屏、横屏或大字体下也能看完
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
                         text = "当前版本：v${BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.bodySmall,

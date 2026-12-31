@@ -300,6 +300,51 @@ class GaiaFrameParserTest {
     }
 
     @Test
+    fun handshakeV3TtlCountsFromTheDowngradeNotFromTheLastConnection() {
+        val day = 24 * 3600_000L
+        val t0 = 1_000_000_000L
+        val mac = "AA:BB:CC:DD:EE:01"
+        val neg = GaiaVersionNegotiator(MemoryStore())
+        assertEquals(4, neg.beginSession(mac, manualPolicy = 0, now = t0))
+        neg.onHandshakeFailure("timeout")
+        assertTrue(neg.onHandshakeSuccess(mac, responseFrameVer = 3, now = t0))
+
+        // 每天都连一次：7 天内沿用 v3，这些连接不能把到期时间往后推
+        for (d in 1..6) {
+            assertEquals(3, neg.beginSession(mac, manualPolicy = 0, now = t0 + d * day))
+            assertTrue(neg.onHandshakeSuccess(mac, responseFrameVer = 3, now = t0 + d * day))
+        }
+        // 手动统一 v3 的连接同样没有试过 v4
+        assertEquals(3, neg.beginSession(mac, manualPolicy = 1, now = t0 + 7 * day))
+        assertTrue(neg.onHandshakeSuccess(mac, responseFrameVer = 3, now = t0 + 7 * day))
+
+        assertEquals(4, neg.beginSession(mac, manualPolicy = 0, now = t0 + 7 * day))
+    }
+
+    @Test
+    fun downgradeRecordsFromTheFutureAreTreatedAsExpired() {
+        val t0 = 1_000_000_000_000L
+        val earlier = t0 - 365 * 24 * 3600_000L
+
+        val hsMac = "AA:BB:CC:DD:EE:02"
+        val hs = GaiaVersionNegotiator(MemoryStore())
+        hs.beginSession(hsMac, manualPolicy = 0, now = t0)
+        hs.onHandshakeFailure("timeout")
+        assertTrue(hs.onHandshakeSuccess(hsMac, responseFrameVer = 3, now = t0))
+        // 系统时间被回拨后重探 v4，而不是等到时间重新追上记录
+        assertEquals(4, hs.beginSession(hsMac, manualPolicy = 0, now = earlier))
+
+        val layeredMac = "AA:BB:CC:DD:EE:03"
+        val layered = GaiaVersionNegotiator(MemoryStore())
+        layered.beginSession(layeredMac, manualPolicy = 0, now = t0)
+        assertTrue(layered.onHandshakeSuccess(layeredMac, responseFrameVer = 3, now = t0))
+        repeat(GaiaVersionNegotiator.V4_REJECT_THRESHOLD) { layered.onVendor27V4Rejected(layeredMac, now = t0) }
+        assertEquals(3, layered.versionFor(519))
+        layered.beginSession(layeredMac, manualPolicy = 0, now = earlier)
+        assertEquals(4, layered.versionFor(519))
+    }
+
+    @Test
     fun parsesMacBytesRoundTrip() {
         val b = GaiaClient.macBytes("AA:BB:CC:01:02:FF")!!
         assertEquals("AA:BB:CC:01:02:FF", GaiaClient.macStr(b, 0))
