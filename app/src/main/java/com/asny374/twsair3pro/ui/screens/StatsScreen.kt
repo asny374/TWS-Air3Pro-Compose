@@ -56,7 +56,7 @@ fun StatsScreen(
     ui: MainUiState
 ) {
     val ctx = LocalContext.current
-    val tick = ui.statsVersion to st.deviceMac
+    val tick = Triple(ui.statsVersion, st.deviceMac, st.handshakeOk)
     var showClearUsage by remember(st.deviceMac) { mutableStateOf(false) }
 
     LaunchedEffect(st.usable) {
@@ -85,13 +85,8 @@ fun StatsScreen(
     }
 
     val usageEnabled = remember(tick) { UsageTracker.enabled(ctx) }
-    val sum = remember(tick) { UsageTracker.summary(ctx) }
-    val curS = remember(tick) { UsageTracker.current(ctx) }
-    val sess = remember(tick) { UsageTracker.sessions(ctx) }
-    val chgs = remember(tick) { UsageTracker.charges(ctx) }
-    val caseSamples = remember(tick) { UsageTracker.caseSamples(ctx) }
-    val pred = remember(tick, st.batL, st.batR, st.noiseMode) {
-        UsageTracker.predictMinutes(ctx, st.batL, st.batR, st.noiseMode)
+    val stats = remember(tick, st.batL, st.batR, st.noiseMode) {
+        UsageTracker.statsForDevice(ctx, st.deviceMac, st.batL, st.batR, st.noiseMode)
     }
 
     Column(
@@ -116,6 +111,14 @@ fun StatsScreen(
                 }
             )
             Spacer(Modifier.height(8.dp))
+            if (stats == null) {
+                Text("连接成功后将显示这副耳机的使用记录。", style = MaterialTheme.typography.bodyMedium)
+                OutlinedButton(onClick = { showClearUsage = true }) { Text("清空所有设备的记录") }
+                return@SectionCard
+            }
+            val sum = stats.summary
+            val curS = stats.current
+            val pred = stats.predictedMinutes
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -207,17 +210,19 @@ fun StatsScreen(
             }
         }
 
+        if (stats == null) return@Column
+
         // ---- 2. 降噪时长占比环形图 ----
         SectionCard("降噪模式占比") {
-            AncDonutChart(ancMs = sum.ancMs)
+            AncDonutChart(ancMs = stats.summary.ancMs)
         }
 
         // ---- 3. 充电盒电量趋势折线图 ----
         SectionCard("充电盒 7 天电量趋势") {
-            CaseBatteryLineChart(samples = caseSamples)
+            CaseBatteryLineChart(samples = stats.caseSamples)
             Spacer(Modifier.height(6.dp))
             Text(
-                text = sum.caseTrend,
+                text = stats.summary.caseTrend,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -225,6 +230,8 @@ fun StatsScreen(
 
         // ---- 4. 最近使用 & 充电历史 + CSV 导出 ----
         SectionCard("历史记录与导出") {
+            val sess = stats.sessions
+            val chgs = stats.charges
             if (sess.isEmpty() && chgs.isEmpty()) {
                 Text(
                     text = "暂无已完成的会话或充电记录，使用一次后会出现在这里。",
@@ -273,7 +280,12 @@ fun StatsScreen(
             ) {
                 FilledTonalButton(
                     onClick = {
-                        val csv = UsageTracker.exportCsv(ctx)
+                        val csv = UsageTracker.exportCsv(ctx, stats.owner)
+                        if (csv == null) {
+                            vm.bumpStats()
+                            vm.showFeedback("设备已切换，请确认使用记录后重新导出", toastToo = true)
+                            return@FilledTonalButton
+                        }
                         var copied = false
                         var copyErr: String? = null
                         when (val clipCheck = ExportValidator.validateForClipboard(csv, "暂无统计记录")) {
