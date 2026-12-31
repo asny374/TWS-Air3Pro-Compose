@@ -87,6 +87,10 @@ internal class GaiaVersionNegotiator(private val store: Store) {
     private fun layeredKey(mac: String): String = "protoLayered_${normMac(mac)}"
     private fun layeredAtKey(mac: String): String = "protoLayeredAt_${normMac(mac)}"
 
+    /** 无时间戳、已满 TTL，或时间戳晚于当前时间（系统时间被回拨）都视为过期，避免降级记录长期不失效。 */
+    private fun isExpired(since: Long, now: Long, ttlMs: Long): Boolean =
+        since <= 0L || now < since || now - since >= ttlMs
+
     fun loadProfile(mac: String, now: Long = System.currentTimeMillis(), manualPolicy: Int = 0): Profile {
         val m = normMac(mac)
         if (m.isEmpty()) return Profile(handshakeVer = 4, layeredV4Queries = true)
@@ -97,7 +101,7 @@ internal class GaiaVersionNegotiator(private val store: Store) {
         val hs = when (savedHs) {
             3 -> {
                 // 2.2：手动强制 v3 策略不受 TTL 重探影响；否则无时间戳旧记录或超过 7 天 TTL 后自动重探 v4 一次
-                val expired = hsDowngradedAt <= 0L || now - hsDowngradedAt >= HANDSHAKE_DOWNGRADE_TTL_MS
+                val expired = isExpired(hsDowngradedAt, now, HANDSHAKE_DOWNGRADE_TTL_MS)
                 if (manualPolicy == 1 || !expired) 3 else 4
             }
             4 -> 4
@@ -106,7 +110,7 @@ internal class GaiaVersionNegotiator(private val store: Store) {
         val layered = when (savedLayered) {
             0 -> {
                 // 降级记录超过 TTL（或跟随握手重探恢复 v4）后放开重探，避免一次偶发异常导致永久棘轮降级
-                if (hs == 4 && (downgradedAt <= 0L || now - downgradedAt >= DOWNGRADE_TTL_MS)) true else false
+                hs == 4 && isExpired(downgradedAt, now, DOWNGRADE_TTL_MS)
             }
             1 -> hs == 4
             else -> hs == 4
@@ -134,6 +138,7 @@ internal class GaiaVersionNegotiator(private val store: Store) {
      * 实机协议特征（iQOO TWS Air3 Pro）：手机以 v4 发 768 握手时，耳机正常接受并以 v3 帧头回包（FF 03 ... 83 00 00 03 ...），
      * 属于合法的协议向下协商，必须放行并保留本次成功的发包版本（activeHandshakeVer）。
      * 2.2：降级至 v3 成功时记录降级时间戳（7 天后自动重探 v4）；v4 成功时清除降级记录。
+     * 直接沿用已存 v3 的连接没有试过 v4，不刷新时间戳，否则经常连接的耳机永远等不到重探。
      */
     @Synchronized
     fun onHandshakeSuccess(
@@ -153,7 +158,7 @@ internal class GaiaVersionNegotiator(private val store: Store) {
         if (m.isNotEmpty()) {
             store.putInt(hsKey(m), confirmedSendVer)
             if (confirmedSendVer == 3) {
-                store.putLong(hsAtKey(m), now)
+                if (4 in triedHandshakeVers) store.putLong(hsAtKey(m), now)
             } else {
                 store.remove(hsAtKey(m))
             }
