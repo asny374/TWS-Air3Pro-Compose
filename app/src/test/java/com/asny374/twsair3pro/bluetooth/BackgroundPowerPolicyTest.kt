@@ -170,4 +170,69 @@ class BackgroundPowerPolicyTest {
         assertEquals(0, policy.consecutiveProbeFails)
         assertTrue(st.copy(lastRxAt = rx + 305_000L).isRxFresh(rx + 306_000L, background = true, deepPowerSave = true))
     }
+
+    @Test
+    fun sixtySecondTierReschedulesRemainingDeadlineInsteadOfSlippingTo120s() {
+        val interval = BackgroundPowerPolicy.WIDGET_SYNC_FAST_NO_SAVER_MS // 60_000L
+        val t0 = 10_000_000L
+        val replyAt = t0 + 200L // t=0.2s 收到耳机回包
+
+        // t=60s 触发：距上次收包仅 59.8s -> 跳过发包，但按到期时间仅等待剩余 ~250ms 补查，绝不拖到 t=120s
+        val tick60 = t0 + 60_000L
+        assertFalse(BackgroundPowerPolicy.shouldPollHardwareOnTick(tick60, usable = true, lastRxAt = replyAt, intervalMs = interval))
+        val makeupDelay = BackgroundPowerPolicy.nextWidgetSyncDelayMs(now = tick60, lastAnchorAt = replyAt, intervalMs = interval)
+        assertTrue("补查延迟应远小于 60s，实际 ${makeupDelay}ms", makeupDelay in 200L..1_000L)
+
+        // 补查触发时刻（约 t=60.25s）：必须执行查询
+        val makeupAt = tick60 + makeupDelay
+        assertTrue(BackgroundPowerPolicy.shouldPollHardwareOnTick(makeupAt, usable = true, lastRxAt = replyAt, intervalMs = interval))
+        assertTrue(makeupAt < t0 + 62_000L)
+    }
+
+    @Test
+    fun sixtySecondTierSkipsFreshRealtimeFrameAndPollsAt110s() {
+        val interval = BackgroundPowerPolicy.WIDGET_SYNC_FAST_NO_SAVER_MS // 60_000L
+        val t0 = 10_000_000L
+        val realtimeFrameAt = t0 + 50_000L // t=50s 刚收到实时帧
+
+        // t=60s 触发：10s 前刚收过帧 -> 不发冗余包，下一次按到期时间排在 t=110s
+        val tick60 = t0 + 60_000L
+        assertFalse(BackgroundPowerPolicy.shouldPollHardwareOnTick(tick60, usable = true, lastRxAt = realtimeFrameAt, intervalMs = interval))
+        val nextDelay = BackgroundPowerPolicy.nextWidgetSyncDelayMs(now = tick60, lastAnchorAt = realtimeFrameAt, intervalMs = interval)
+        assertEquals(50_000L, nextDelay)
+
+        val nextAt = tick60 + nextDelay // t=110s
+        assertEquals(t0 + 110_000L, nextAt)
+        assertTrue(BackgroundPowerPolicy.shouldPollHardwareOnTick(nextAt, usable = true, lastRxAt = realtimeFrameAt, intervalMs = interval))
+    }
+
+    @Test
+    fun standard120sAnd180sTiersDoNotPollEarlyOrDuplicateAndIdleStaysZero() {
+        val t0 = 20_000_000L
+        val replyAt = t0 + 200L
+
+        // 120s 档：t=60s 不提前查，t=120.2s 精确到期才查
+        val tier120 = BackgroundPowerPolicy.WIDGET_SYNC_NORMAL_MS
+        assertFalse(BackgroundPowerPolicy.shouldPollHardwareOnTick(t0 + 60_000L, true, replyAt, tier120))
+        assertEquals(120_000L, BackgroundPowerPolicy.nextWidgetSyncDelayMs(replyAt, replyAt, tier120))
+        assertTrue(BackgroundPowerPolicy.shouldPollHardwareOnTick(replyAt + tier120, true, replyAt, tier120))
+
+        // 180s 档：t=120s 不提前查，t=180.2s 精确到期才查
+        val tier180 = BackgroundPowerPolicy.WIDGET_SYNC_DEEP_BRIGHT_MS
+        assertFalse(BackgroundPowerPolicy.shouldPollHardwareOnTick(t0 + 120_000L, true, replyAt, tier180))
+        assertEquals(180_000L, BackgroundPowerPolicy.nextWidgetSyncDelayMs(replyAt, replyAt, tier180))
+        assertTrue(BackgroundPowerPolicy.shouldPollHardwareOnTick(replyAt + tier180, true, replyAt, tier180))
+
+        // 未连接 / 息屏省电 / 无小部件：interval=0 -> 不查询、不调度
+        assertFalse(BackgroundPowerPolicy.shouldPollHardwareOnTick(t0 + 999_000L, usable = true, lastRxAt = replyAt, intervalMs = 0L))
+        assertEquals(0L, BackgroundPowerPolicy.nextWidgetSyncDelayMs(t0 + 999_000L, lastAnchorAt = replyAt, intervalMs = 0L))
+
+        val noWidget = BackgroundPowerPolicy.evaluate(
+            BackgroundPowerPolicy.Input(
+                connected = true, usable = true, appForeground = false, screenOn = true,
+                hasWidgets = false, autoPowerSave = false, systemPowerSave = false, earbudStandby = false
+            )
+        )
+        assertEquals(0L, noWidget.widgetSyncIntervalMs)
+    }
 }

@@ -400,6 +400,7 @@ class GaiaClient private constructor(context: Context) {
     @Volatile private var lastSavedCacheSig = ""
     @Volatile private var lastStandbyFlag = false
     @Volatile private var lastWakeSyncAt = 0L
+    @Volatile private var lastWidgetPollAt = 0L
 
     private val seenDeviceNames = LinkedHashSet<String>()
     private val seenMacs = LinkedHashSet<String>()
@@ -580,6 +581,14 @@ class GaiaClient private constructor(context: Context) {
     fun widgetSyncIntervalMs(hasWidgets: Boolean = true): Long =
         currentPowerDecision(hasWidgets = hasWidgets).widgetSyncIntervalMs
 
+    /** 按到期时间（max(lastRxAt, lastWidgetPollAt) + 当前档位周期）返回下一次小部件同步延迟（ms），0 表示不调度。 */
+    fun widgetNextSyncDelayMs(now: Long = System.currentTimeMillis(), hasWidgets: Boolean = true): Long {
+        val intervalMs = widgetSyncIntervalMs(hasWidgets = hasWidgets)
+        if (intervalMs <= 0L) return 0L
+        val anchor = maxOf(st.lastRxAt, lastWidgetPollAt)
+        return BackgroundPowerPolicy.nextWidgetSyncDelayMs(now, anchor, intervalMs)
+    }
+
     fun powerPolicySummary(): String = currentPowerDecision().label()
 
     private fun handlePowerIntent(i: Intent) {
@@ -660,15 +669,17 @@ class GaiaClient private constructor(context: Context) {
         }
     }
 
-    /** 小部件亮屏周期刷新回调：超过 10s 未收到实时帧时主动拉取最新电量与降噪。 */
+    /** 小部件亮屏周期刷新回调：按到期时间（lastRxAt + 当前档位周期）判断是否需要主动拉取最新电量与降噪。 */
     fun onWidgetPeriodicSync(): Boolean {
         val dec = currentPowerDecision(hasWidgets = true)
-        if (dec.widgetSyncIntervalMs <= 0L) return false
+        val intervalMs = dec.widgetSyncIntervalMs
+        if (intervalMs <= 0L) return false
         val s = st
         val now = System.currentTimeMillis()
-        if (BackgroundPowerPolicy.shouldPollHardwareOnTick(now, s.usable, s.lastRxAt)) {
+        if (BackgroundPowerPolicy.shouldPollHardwareOnTick(now, s.usable, s.lastRxAt, intervalMs)) {
+            lastWidgetPollAt = now
             send(27, 519, ByteArray(0))
-            if (s.ancConfirmedAt <= 0L || now - s.ancConfirmedAt >= 60_000L) {
+            if (s.ancConfirmedAt <= 0L || now - s.ancConfirmedAt >= intervalMs) {
                 send(27, 560, ByteArray(0))
             }
         }
@@ -1642,6 +1653,7 @@ class GaiaClient private constructor(context: Context) {
 
     private fun closeSocketsLocked(): Boolean {
         running = false
+        lastWidgetPollAt = 0L
         budgetEngine.cancelAclSettle()
         batPollJob?.cancel()
         heartbeatJob?.cancel()

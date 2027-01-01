@@ -61,6 +61,7 @@ class TwsWidget : AppWidgetProvider() {
         @Volatile private var refreshPending = false
         @Volatile private var scheduled = false
         @Volatile private var scheduledPeriodMs = 0L
+        @Volatile private var scheduledDueAtMs = 0L
         private var scheduledRun: Runnable? = null
         private var pendingRun: Runnable? = null
 
@@ -77,6 +78,7 @@ class TwsWidget : AppWidgetProvider() {
             scheduledRun = null
             scheduled = false
             scheduledPeriodMs = 0L
+            scheduledDueAtMs = 0L
         }
 
         @Synchronized
@@ -85,6 +87,7 @@ class TwsWidget : AppWidgetProvider() {
             pendingRun?.let { UI.removeCallbacks(it) }
             scheduled = false
             scheduledPeriodMs = 0L
+            scheduledDueAtMs = 0L
             refreshPending = false
             refreshNow(ctx)
         }
@@ -92,27 +95,34 @@ class TwsWidget : AppWidgetProvider() {
         @Synchronized
         private fun scheduleNext(ctx: Context) {
             val g = GaiaClient.peek()
+            val now = System.currentTimeMillis()
             val periodMs = g?.widgetSyncIntervalMs(hasWidgets = true) ?: 0L
-            if (periodMs <= 0L) {
+            val delayMs = g?.widgetNextSyncDelayMs(now = now, hasWidgets = true) ?: 0L
+            if (periodMs <= 0L || delayMs <= 0L) {
                 // 未连接、息屏省电或无小部件时彻底挂起定时刷新（零后台唤醒）
                 pausePeriodicRefresh()
                 return
             }
-            if (scheduled && scheduledPeriodMs == periodMs) return
+            val targetDueAt = now + delayMs
+            if (scheduled && scheduledPeriodMs == periodMs && kotlin.math.abs(scheduledDueAtMs - targetDueAt) < 1_000L) {
+                return
+            }
             scheduledRun?.let { UI.removeCallbacks(it) }
             scheduled = true
             scheduledPeriodMs = periodMs
+            scheduledDueAtMs = targetDueAt
             val app = ctx.applicationContext
             val run = Runnable {
                 synchronized(this@Companion) {
                     scheduled = false
                     scheduledPeriodMs = 0L
+                    scheduledDueAtMs = 0L
                 }
                 GaiaClient.peek()?.onWidgetPeriodicSync()
                 refreshNow(app)
             }
             scheduledRun = run
-            UI.postDelayed(run, periodMs)
+            UI.postDelayed(run, delayMs)
         }
 
         /** 关键状态变化（连接/电量/降噪/亮屏/按钮反馈）零延迟立即刷新，不被节流窗口拖慢。 */
@@ -411,6 +421,7 @@ class TwsWidget : AppWidgetProvider() {
             pendingRun?.let { UI.removeCallbacks(it) }
             scheduled = false
             scheduledPeriodMs = 0L
+            scheduledDueAtMs = 0L
             refreshPending = false
         }
     }
