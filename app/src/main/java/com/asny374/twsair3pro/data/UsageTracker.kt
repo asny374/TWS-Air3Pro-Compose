@@ -11,6 +11,7 @@ import android.os.Build
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -188,21 +189,14 @@ object UsageTracker {
     private var cachedCharges: MutableList<Charge>? = null
     private var cachedCaseSamples: MutableList<LongArray>? = null
 
-    /** 已完成会话的增量耗电聚合缓存（条目 11：避免每帧电量回包整表扫描 sessions）。 */
-    private data class CompletedRateAgg(
-        var cutoffAt: Long = 0L,
-        var disMsL: Long = 0L,
-        var dropL: Int = 0,
-        var disMsR: Long = 0L,
-        var dropR: Int = 0,
-        val disAncMsL: LongArray = LongArray(3),
-        val dropAncL: IntArray = IntArray(3),
-        val disAncMsR: LongArray = LongArray(3),
-        val dropAncR: IntArray = IntArray(3)
-    )
-
-    private var completedAgg: CompletedRateAgg? = null
-
+    /**
+     * 耗电率近期加权半衰期：21 天（在 14~30 天推荐区间取中位值，既能随 3 周内的电池衰减/气温变化快速收敛，
+     * 又能为非每日佩戴用户保留足够样本稳定性）。
+     */
+    internal const val RATE_HALF_LIFE_MS = 21L * 24 * 3600 * 1000L
+    private const val ANOMALY_MIN_SESSIONS = 4
+    private const val ANOMALY_UPPER_FACTOR = 1.8
+    private const val ANOMALY_FALLBACK_WEIGHT = 0.1
     internal const val CASE_BASELINE_FRESH_MS = 30 * 60 * 1000L
 
     /**
@@ -301,33 +295,6 @@ object UsageTracker {
         }
     }
 
-    private fun invalidateCompletedAgg() {
-        completedAgg = null
-    }
-
-    private fun ensureCompletedAgg(c: Context, now: Long): CompletedRateAgg {
-        val existing = completedAgg
-        if (existing != null && now - existing.cutoffAt < 60 * 60_000L) {
-            return existing
-        }
-        val list = sessions(c)
-        val agg = CompletedRateAgg(cutoffAt = now)
-        for (s in list) {
-            agg.disMsL += s.disMsL
-            agg.dropL += s.dropL
-            agg.disMsR += s.disMsR
-            agg.dropR += s.dropR
-            for (m in 0..2) {
-                agg.disAncMsL[m] += s.disAncMsL[m]
-                agg.dropAncL[m] += s.dropAncL[m]
-                agg.disAncMsR[m] += s.disAncMsR[m]
-                agg.dropAncR[m] += s.dropAncR[m]
-            }
-        }
-        completedAgg = agg
-        return agg
-    }
-
     /** 仅当断连前 30 分钟内读到过实时盒电量时，才允许将其作为下次盒充电推断基线（条目 11）。 */
     internal fun shouldUseCaseBaseline(eCase: Int, eCaseAt: Long, sessionEnd: Long): Boolean =
         eCase in 0..100 && eCaseAt > 0L && sessionEnd >= eCaseAt && (sessionEnd - eCaseAt) <= CASE_BASELINE_FRESH_MS
@@ -406,7 +373,6 @@ object UsageTracker {
         val cutoff = System.currentTimeMillis() - KEEP_MS
         val keep = list.filter { it.end == 0L || it.end >= cutoff }.takeLast(MAX_SESSIONS)
         cachedSessions = keep.toMutableList()
-        invalidateCompletedAgg()
         prefs(c).edit()
             .putString(historyKey(c, "usageSessions"), keep.joinToString("\n") { enc(it) })
             .putLong(BASELINE_END, completed?.end ?: 0L)
@@ -812,65 +778,122 @@ object UsageTracker {
         return cur
     }
 
-    /** 纯函数计算耗电率（方便单测）：分档采用真实放电分母 disAncMsL/R，不含充电/缺耳时段。 */
-    internal fun computeRatePerHour(all: List<Session>, left: Boolean, mode: Int): Double {
-        var ms = 0L
-        var drop = 0
-        for (s in all) {
-            if (mode in 0..2) {
-                ms += if (left) s.disAncMsL[mode] else s.disAncMsR[mode]
-                drop += if (left) s.dropAncL[mode] else s.dropAncR[mode]
+    /**
+     * 纯函数计算耗电率（近期指数衰减加权 + 抗异常剔除，时间参数显式传入不偷读系统时钟）：
+     * - 近期加权：按会话结束时间距 [now] 的间隔做 21 天半衰期指数衰减，进行中会话（end == 0）权重恒为 1.0；
+     * - 抗异常：有效会话（单次放电 >=5 分钟且掉电 >=1%）不少于 4 次时，单次耗电率超过中位数 1.8 倍（与 anomalyCount 同口径）
+     *   默认剔除；若剔除后剩余样本不满足最低门槛，则退化为降权 0.1x；
+     * - 严格保留既有门槛：分档 >=3% 且 >=20 分钟；整体 >=2% 且 >=15 分钟；合理区间 0.5~60%/h。
+     */
+    internal fun computeRatePerHour(all: List<Session>, left: Boolean, mode: Int, now: Long = 0L): Double {
+        if (all.isEmpty()) return -1.0
+        val minDrop = if (mode in 0..2) 3 else 2
+        val minMs = if (mode in 0..2) 20 * 60 * 1000L else 15 * 60 * 1000L
+
+        var totalMs = 0L
+        var totalDrop = 0
+        val msList = LongArray(all.size)
+        val dropList = IntArray(all.size)
+        val validRates = ArrayList<Double>(all.size)
+
+        for (i in all.indices) {
+            val s = all[i]
+            val ms = if (mode in 0..2) {
+                if (left) s.disAncMsL[mode] else s.disAncMsR[mode]
             } else {
-                ms += if (left) s.disMsL else s.disMsR
-                drop += if (left) s.dropL else s.dropR
+                if (left) s.disMsL else s.disMsR
+            }
+            val drop = if (mode in 0..2) {
+                if (left) s.dropAncL[mode] else s.dropAncR[mode]
+            } else {
+                if (left) s.dropL else s.dropR
+            }
+            msList[i] = ms
+            dropList[i] = drop
+            totalMs += ms
+            totalDrop += drop
+            if (ms >= 5 * 60 * 1000L && drop >= 1) {
+                validRates.add(drop * 3_600_000.0 / ms)
             }
         }
-        if (mode in 0..2) {
-            if (drop < 3 || ms < 20 * 60 * 1000L) return -1.0
-        } else {
-            if (drop < 2 || ms < 15 * 60 * 1000L) return -1.0
+        if (totalDrop < minDrop || totalMs < minMs) return -1.0
+
+        val refNow = if (now > 0L) now else all.maxOfOrNull { if (it.end > 0L) it.end else it.start } ?: 0L
+        val median = if (validRates.size >= ANOMALY_MIN_SESSIONS) {
+            validRates.sort()
+            val mid = validRates.size / 2
+            if (validRates.size % 2 == 1) validRates[mid] else (validRates[mid - 1] + validRates[mid]) / 2.0
+        } else -1.0
+
+        val isAnomaly = BooleanArray(all.size)
+        var nonAnomMs = 0L
+        var nonAnomDrop = 0
+        for (i in all.indices) {
+            val ms = msList[i]
+            val drop = dropList[i]
+            val anom = median > 0.0 && ms >= 5 * 60 * 1000L && drop >= 1 &&
+                (drop * 3_600_000.0 / ms) > median * ANOMALY_UPPER_FACTOR
+            isAnomaly[i] = anom
+            if (!anom) {
+                nonAnomMs += ms
+                nonAnomDrop += drop
+            }
         }
-        val rate = drop * 3600000.0 / ms
+        val excludeAnomalies = nonAnomDrop >= minDrop && nonAnomMs >= minMs
+
+        var weightedDrop = 0.0
+        var weightedMs = 0.0
+        for (i in all.indices) {
+            val ms = msList[i]
+            if (ms <= 0L) continue
+            val s = all[i]
+            val ageMs = if (s.end == 0L || refNow <= 0L) 0L else (refNow - s.end).coerceAtLeast(0L)
+            val timeWeight = if (ageMs == 0L) 1.0 else 0.5.pow(ageMs.toDouble() / RATE_HALF_LIFE_MS.toDouble())
+            val anomFactor = when {
+                !isAnomaly[i] -> 1.0
+                excludeAnomalies -> 0.0
+                else -> ANOMALY_FALLBACK_WEIGHT
+            }
+            val w = timeWeight * anomFactor
+            if (w > 0.0) {
+                weightedDrop += dropList[i] * w
+                weightedMs += ms * w
+            }
+        }
+        if (weightedMs <= 0.0) return -1.0
+        val rate = weightedDrop * 3_600_000.0 / weightedMs
         return if (rate > 0.5 && rate < 60.0) rate else -1.0
     }
 
     @Synchronized
     fun ratePerHour(c: Context, left: Boolean, mode: Int): Double {
-        val agg = ensureCompletedAgg(c, System.currentTimeMillis())
-        val sCur = cur
-        val ms: Long
-        val drop: Int
-        if (mode in 0..2) {
-            ms = (if (left) agg.disAncMsL[mode] else agg.disAncMsR[mode]) +
-                (if (sCur != null) (if (left) sCur.disAncMsL[mode] else sCur.disAncMsR[mode]) else 0L)
-            drop = (if (left) agg.dropAncL[mode] else agg.dropAncR[mode]) +
-                (if (sCur != null) (if (left) sCur.dropAncL[mode] else sCur.dropAncR[mode]) else 0)
-            if (drop < 3 || ms < 20 * 60 * 1000L) return -1.0
-        } else {
-            ms = (if (left) agg.disMsL else agg.disMsR) +
-                (if (sCur != null) (if (left) sCur.disMsL else sCur.disMsR) else 0L)
-            drop = (if (left) agg.dropL else agg.dropR) +
-                (if (sCur != null) (if (left) sCur.dropL else sCur.dropR) else 0)
-            if (drop < 2 || ms < 15 * 60 * 1000L) return -1.0
-        }
-        val rate = drop * 3600000.0 / ms
-        return if (rate > 0.5 && rate < 60.0) rate else -1.0
+        ensureLoaded(c)
+        val withCur = sessions(c).toMutableList()
+        cur?.let { withCur.add(it) }
+        return computeRatePerHour(withCur, left, mode, now = System.currentTimeMillis())
     }
 
-    @Synchronized
-    fun predictMinutes(c: Context, l: Int, r: Int, mode: Int): Int {
+    internal fun predictMinutesFrom(all: List<Session>, l: Int, r: Int, mode: Int, now: Long): Int {
         var best = -1
         val bats = intArrayOf(l, r)
         for (k in 0..1) {
             if (bats[k] < 0) continue
-            var rate = if (mode in 0..2) ratePerHour(c, k == 0, mode) else -1.0
-            if (rate < 0) rate = ratePerHour(c, k == 0, -1)
-            if (rate < 0) rate = ratePerHour(c, k != 0, -1)
+            var rate = if (mode in 0..2) computeRatePerHour(all, k == 0, mode, now) else -1.0
+            if (rate < 0) rate = computeRatePerHour(all, k == 0, -1, now)
+            if (rate < 0) rate = computeRatePerHour(all, k != 0, -1, now)
             if (rate < 0) continue
             val mins = (bats[k] / rate * 60.0).roundToInt()
             if (best < 0 || mins < best) best = mins
         }
         return best
+    }
+
+    @Synchronized
+    fun predictMinutes(c: Context, l: Int, r: Int, mode: Int): Int {
+        ensureLoaded(c)
+        val withCur = sessions(c).toMutableList()
+        cur?.let { withCur.add(it) }
+        return predictMinutesFrom(withCur, l, r, mode, now = System.currentTimeMillis())
     }
 
     private fun maybeLowRemind(c: Context, l: Int, r: Int, bits: Int, mode: Int, now: Long) {
@@ -961,8 +984,8 @@ object UsageTracker {
             weekMs = weekMs,
             weekCount = weekCount,
             ancMs = ancMs,
-            rateL = computeRatePerHour(withCur, true, -1),
-            rateR = computeRatePerHour(withCur, false, -1),
+            rateL = computeRatePerHour(withCur, true, -1, now),
+            rateR = computeRatePerHour(withCur, false, -1, now),
             health = healthText(all),
             anomalies = anomalyCount(all),
             caseTrend = caseTrendText(c)
@@ -1023,7 +1046,6 @@ object UsageTracker {
         lastSaveCurAt = 0L
         lastSaveCaseSamplesAt = 0L
         caseSamplesDirty = false
-        invalidateCompletedAgg()
     }
 
     @Synchronized

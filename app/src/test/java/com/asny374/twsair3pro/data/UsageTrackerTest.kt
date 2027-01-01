@@ -425,4 +425,81 @@ class UsageTrackerTest {
         val nonEmpty = UsageTracker.formatCsv(listOf(UsageTracker.Session(start = 1000L, end = 61_000L, activeMs = 60_000L)), emptyList(), now = 61_000L)
         assertTrue(nonEmpty.contains("开始时间"))
     }
+
+    @Test
+    fun recencyWeightedRatePrioritizesRecentFasterDrainAndShortensPrediction() {
+        val dayMs = 24L * 3600_000L
+        val now = 100L * dayMs
+        val hour = 3_600_000L
+        // 60 天前旧记录：耗电慢（10%/h）；今天新记录（含进行中会话）：耗电快（20%/h）
+        val oldSlow = UsageTracker.Session(
+            start = now - 60 * dayMs - hour,
+            end = now - 60 * dayMs,
+            disMsL = hour, dropL = 10,
+            disMsR = hour, dropR = 10
+        )
+        val recentFast = UsageTracker.Session(
+            start = now - hour,
+            end = 0L, // 进行中会话，权重按最新 1.0 处理
+            disMsL = hour, dropL = 20,
+            disMsR = hour, dropR = 20
+        )
+        val flatAvg = 15.0
+        val weightedRate = UsageTracker.computeRatePerHour(listOf(oldSlow, recentFast), left = true, mode = -1, now = now)
+        assertTrue("近期加权耗电率应显著高于全历史均值 15%/h，实际 $weightedRate", weightedRate > flatAvg + 3.0)
+        assertTrue("耗电率应处于新旧区间内", weightedRate < 20.0)
+
+        // 剩余 50% 电量：全历史均值为 200 分钟，新算法预测应明显更短（<= 165 分钟）
+        val predMins = UsageTracker.predictMinutesFrom(listOf(oldSlow, recentFast), l = 50, r = 50, mode = -1, now = now)
+        assertTrue("预测剩余时长应明显短于全历史平均的 200 分钟，实际 $predMins 分钟", predMins in 150..168)
+    }
+
+    @Test
+    fun anomalyRejectionSuppressesExtremeOutlierWithoutBreakingThresholdsOrIsolation() {
+        val dayMs = 24L * 3600_000L
+        val now = 100L * dayMs
+        val hour = 3_600_000L
+        fun normal(daysAgo: Int, dropL: Int = 10, dropR: Int = 12, mode0DropL: Int = 12) = UsageTracker.Session(
+            start = now - daysAgo * dayMs - hour,
+            end = now - daysAgo * dayMs,
+            disMsL = hour, dropL = dropL,
+            disMsR = hour, dropR = dropR,
+            disAncMsL = longArrayOf(hour, 0L, 0L),
+            dropAncL = intArrayOf(mode0DropL, 0, 0)
+        )
+        val baseline = listOf(normal(4), normal(3), normal(2), normal(1))
+        val extremeAnomaly = UsageTracker.Session(
+            start = now - hour,
+            end = now,
+            disMsL = hour, dropL = 50, // 50%/h >> 中位数 10%/h * 1.8
+            disMsR = hour, dropR = 12,
+            disAncMsL = longArrayOf(hour, 0L, 0L),
+            dropAncL = intArrayOf(50, 0, 0)
+        )
+
+        val cleanRateL = UsageTracker.computeRatePerHour(baseline, left = true, mode = -1, now = now)
+        val pollutedRateL = UsageTracker.computeRatePerHour(baseline + extremeAnomaly, left = true, mode = -1, now = now)
+        // 无异常时为 10%/h；加入一条 50%/h 极端异常后偏差必须 <= 0.5%/h（旧全历史平均会飙到 18%/h）
+        assertEquals(10.0, cleanRateL, 0.01)
+        assertTrue("极端异常被压制后偏差应 <= 0.5%/h，实际 $pollutedRateL", kotlin.math.abs(pollutedRateL - cleanRateL) <= 0.5)
+
+        // 左右耳与降噪档位严格隔离：左耳 10%/h 不影响右耳 12%/h；降噪 0 档 12%/h 不串到 2 档
+        val rateR = UsageTracker.computeRatePerHour(baseline + extremeAnomaly, left = false, mode = -1, now = now)
+        assertEquals(12.0, rateR, 0.01)
+        val rateMode0L = UsageTracker.computeRatePerHour(baseline + extremeAnomaly, left = true, mode = 0, now = now)
+        assertEquals(12.0, rateMode0L, 0.5)
+        assertEquals(-1.0, UsageTracker.computeRatePerHour(baseline + extremeAnomaly, left = true, mode = 2, now = now), 0.01)
+
+        // 样本门槛保留：整体 <15 分钟或掉电 <2%、分档 <20 分钟或掉电 <3% 仍返回 -1.0
+        val tooShort = UsageTracker.Session(start = now - 600_000L, end = now, disMsL = 600_000L, dropL = 5)
+        assertEquals(-1.0, UsageTracker.computeRatePerHour(listOf(tooShort), left = true, mode = -1, now = now), 0.01)
+        val tooFewDrops = UsageTracker.Session(start = now - hour, end = now, disMsL = hour, dropL = 1)
+        assertEquals(-1.0, UsageTracker.computeRatePerHour(listOf(tooFewDrops), left = true, mode = -1, now = now), 0.01)
+        val modeTooFewDrops = UsageTracker.Session(
+            start = now - hour, end = now,
+            disAncMsL = longArrayOf(hour, 0L, 0L),
+            dropAncL = intArrayOf(2, 0, 0)
+        )
+        assertEquals(-1.0, UsageTracker.computeRatePerHour(listOf(modeTooFewDrops), left = true, mode = 0, now = now), 0.01)
+    }
 }
