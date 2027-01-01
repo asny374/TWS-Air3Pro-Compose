@@ -2,6 +2,23 @@
 
 All notable changes to **TWS-Air3Pro-Compose** are documented in this file.
 
+## [v1.1.8] - 2027-01-01 (`versionCode = 11`)
+
+### Changed & Optimized
+- **小部件按到期时间调度（修复 60 秒档错位）**：`BackgroundPowerPolicy`、`GaiaClient` 与 `TwsWidget` 改用按到期时间调度（`max(lastRxAt, lastWidgetPollAt) + 当前档位周期`），周期触发若因回包 RTT 或刚收到独立实时帧被跳过，按剩余时间（下限 `250ms`）补一次精确调度，消除 60 秒档实际约 120 秒才查一次的偏差，同时保持 120s/180s 档行为及息屏/断连/无小部件零轮询。
+- **剩余时长预测改近期加权 + 抗异常**：`UsageTracker.computeRatePerHour` 改为 21 天半衰期指数衰减加权（进行中会话权重 `1.0`），并在有效会话 ≥4 次时按 1.8× 中位数口径剔除极端高耗电异常（剔除后不足门槛则降权 `0.1×`）；首页 `predictMinutes` 与统计页 `summary` 统一口径，保留既有样本门槛与回退顺序。
+- **重连预算短连接衰减替代清零**：`ReconnectBudgetEngine.onStableConnected(now, stableDurationMs)` 改为稳定满 15 秒仅衰减 `attempt - 1`、连续稳定满 5 分钟才完全清零；引入 60 秒短连抖动回收窗口，确保正常短听收盒（间隔 ≥2 分钟）仍为 0ms 无退避，而 15 秒连断抖动循环可正常累积并触发递增退避。
+
+## [v1.1.7] - 2027-01-01 (`versionCode = 10`)
+
+### Fixed
+- 合并 PR #5：修复握手降级 TTL 被后续连接不断刷新的问题；更新弹窗长说明支持滚动展示。
+
+## [v1.1.6] - 2026-12-31 (`versionCode = 9`)
+
+### Fixed
+- 合并 PR #3：加固设备切换期间使用统计归属与 CSV 导出隔离。
+
 ## [v1.1.5] - 2026-12-30 (`versionCode = 8`)
 
 ### Fixed
