@@ -200,12 +200,63 @@ class ReconnectPolicyTest {
             val dec = engine.requestAclConnect(now, background = true)
             assertTrue(dec is ReconnectBudgetEngine.Decision.Proceed)
             assertEquals("第 $i 次正常开盖不应陷入 60s 退避", 0L, (dec as ReconnectBudgetEngine.Decision.Proceed).delayMs)
-            // 稳定连接 15s 后清零失败计数
+            // 稳定连接 15s 后衰减 1 次计数
             now += 15_000L
-            engine.onStableConnected(now)
+            engine.onStableConnected(now, stableDurationMs = 15_000L)
             now += 120_000L
         }
         assertFalse(engine.isBudgetExhausted())
+    }
+
+    @Test
+    fun rapid15sConnectDisconnectLoopAccumulatesAttemptAndTriggersBackoff() {
+        val engine = ReconnectBudgetEngine()
+        var now = 6_000_000L
+        val delays = mutableListOf<Long>()
+        var stopped = false
+
+        // 模拟“连上 15 秒就断、立刻重连”的抖动循环：attempt 应逐步累积并触发递增退避，直至耗尽 Stop
+        for (i in 1..6) {
+            when (val dec = engine.requestAclConnect(now, background = false)) {
+                is ReconnectBudgetEngine.Decision.Proceed -> {
+                    delays.add(dec.delayMs)
+                    now += 15_000L
+                    engine.onStableConnected(now, stableDurationMs = 15_000L)
+                    now += 1_000L
+                    engine.onAclDisconnect(now, wasConnectingOrShortLive = true)
+                    now += 1_000L
+                }
+                is ReconnectBudgetEngine.Decision.Stop -> {
+                    stopped = true
+                }
+            }
+        }
+        assertEquals(listOf(0L, 15_000L, 30_000L, 60_000L, 120_000L), delays)
+        assertTrue(stopped)
+        assertTrue(engine.isBudgetExhausted())
+    }
+
+    @Test
+    fun shortStabilityDecaysByOneWhileFiveMinutesResetsCompletelyAndManualResetIgnoresHourlyCap() {
+        val now = 8_000_000L
+        val engine = ReconnectBudgetEngine(initialAttempt = 4)
+
+        // 稳定 15s 只把 attempt 减 1（4 -> 3），不直接清零
+        engine.onStableConnected(now, stableDurationMs = 15_000L)
+        assertEquals(3, engine.attempt)
+
+        // 稳定满 5 分钟后完全清零（3 -> 0），即使马上断开也不回收
+        engine.onStableConnected(now + 300_000L, stableDurationMs = ReconnectBudgetEngine.FULL_STABLE_RESET_MS)
+        assertEquals(0, engine.attempt)
+        engine.onAclDisconnect(now + 301_000L, wasConnectingOrShortLive = false)
+        assertEquals(0, engine.attempt)
+
+        // 1 小时 20 次频控仍拦截自动连接，手动 reset(byUser = true) 不受影响
+        val fullHistory = (0 until ReconnectBudgetEngine.MAX_PER_HOUR).map { now - 5_000L - it * 1_000L }
+        val capped = ReconnectBudgetEngine(initialAttempt = 5, initialExhaustedAt = now - 60_000L, initialHistory = fullHistory)
+        assertTrue(capped.requestAutoConnect(now, allowCooldownRelease = true) is ReconnectBudgetEngine.Decision.Stop)
+        assertTrue(capped.reset(now, byUser = true))
+        assertEquals(0, capped.attempt)
     }
 
     @Test

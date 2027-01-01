@@ -410,6 +410,7 @@ class GaiaClient private constructor(context: Context) {
     private var heartbeatJob: Job? = null
     private var batchJob: Job? = null
     private var aclReconnectJob: Job? = null
+    private var stableBudgetJob: Job? = null
 
     init {
         prefs.getString("cacheDevName", "").orEmpty().takeIf { it.isNotBlank() }?.let { recordSensitiveName(it) }
@@ -1659,6 +1660,7 @@ class GaiaClient private constructor(context: Context) {
         heartbeatJob?.cancel()
         batchJob?.cancel()
         aclReconnectJob?.cancel()
+        stableBudgetJob?.cancel()
         handshakeTimeoutJob?.cancel()
         widgetAncJob?.cancel()
         val c1 = closeQuiet(socket)
@@ -2400,14 +2402,25 @@ class GaiaClient private constructor(context: Context) {
                                 if (batchMs > 0) delay(batchMs.toLong())
                             }
                         }
-                        scope.launch {
-                            delay(15_000L)
+                        stableBudgetJob?.cancel()
+                        stableBudgetJob = scope.launch {
+                            delay(ReconnectBudgetEngine.SHORT_STABLE_DECAY_MS)
                             synchronized(this@GaiaClient) {
-                                if (gen == reconnectGen.get() && usable()) {
-                                    budgetEngine.onStableConnected(System.currentTimeMillis())
-                                    persistBudgetLocked()
-                                    log("稳定连接 15s，已清零失败重连计数（保留 1 小时频控）")
-                                }
+                                if (gen != reconnectGen.get() || !usable()) return@launch
+                                val t1 = System.currentTimeMillis()
+                                val dur1 = (t1 - st.handshakeAt).coerceAtLeast(ReconnectBudgetEngine.SHORT_STABLE_DECAY_MS)
+                                budgetEngine.onStableConnected(t1, dur1)
+                                persistBudgetLocked()
+                                log("稳定连接 15s，失败重连计数已衰减（attempt=${budgetEngine.attempt}/${ReconnectBudgetEngine.MAX_ATTEMPTS}）")
+                            }
+                            delay(ReconnectBudgetEngine.FULL_STABLE_RESET_MS - ReconnectBudgetEngine.SHORT_STABLE_DECAY_MS)
+                            synchronized(this@GaiaClient) {
+                                if (gen != reconnectGen.get() || !usable()) return@launch
+                                val t2 = System.currentTimeMillis()
+                                val dur2 = (t2 - st.handshakeAt).coerceAtLeast(ReconnectBudgetEngine.FULL_STABLE_RESET_MS)
+                                budgetEngine.onStableConnected(t2, dur2)
+                                persistBudgetLocked()
+                                log("稳定连接满 5 分钟，已清零失败重连计数（保留 1 小时频控）")
                             }
                         }
                     }

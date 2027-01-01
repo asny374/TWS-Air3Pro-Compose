@@ -21,6 +21,11 @@ internal class ReconnectBudgetEngine(
         const val RESET_MIN_GAP_MS = 10 * 60_000L
         const val FLAP_WINDOW_MS = 30_000L
         const val BG_MIN_DELAY_MS = 60_000L
+        /** 稳定满 15s 衰减 1 次失败计数；短连后 60s 内再次连断视作抖动循环并回收该次短衰减。 */
+        const val SHORT_STABLE_DECAY_MS = 15_000L
+        /** 连续稳定满 5 分钟才完全清零失败计数（足以确认非 15s 短连抖动循环）。 */
+        const val FULL_STABLE_RESET_MS = 5 * 60_000L
+        const val SHORT_LOOP_WINDOW_MS = 60_000L
         val BACKOFF_MS = longArrayOf(5_000L, 15_000L, 30_000L, 60_000L, 120_000L)
     }
 
@@ -41,6 +46,17 @@ internal class ReconnectBudgetEngine(
         private set
     private var flapDetected: Boolean = false
     private var settlingMac: String? = null
+    private var lastShortDecayAt: Long = 0L
+
+    private fun reclaimShortDecayIfLooping(now: Long) {
+        if (lastShortDecayAt <= 0L) return
+        if (now - lastShortDecayAt < SHORT_LOOP_WINDOW_MS) {
+            attempt = (attempt + 1).coerceAtMost(MAX_ATTEMPTS)
+            if (attempt >= MAX_ATTEMPTS && exhaustedAt == 0L) exhaustedAt = now
+            flapDetected = true
+        }
+        lastShortDecayAt = 0L
+    }
 
     fun cancelAclSettle() {
         settlingMac = null
@@ -81,6 +97,9 @@ internal class ReconnectBudgetEngine(
      */
     fun onAclDisconnect(now: Long, wasConnectingOrShortLive: Boolean): Boolean {
         cancelAclSettle()
+        if (wasConnectingOrShortLive) {
+            reclaimShortDecayIfLooping(now)
+        }
         val rapidFlap = wasConnectingOrShortLive ||
             (lastAclDisconnectAt > 0L && now - lastAclDisconnectAt < FLAP_WINDOW_MS) ||
             (lastAttemptAt > 0L && now - lastAttemptAt < FLAP_WINDOW_MS)
@@ -100,6 +119,7 @@ internal class ReconnectBudgetEngine(
      */
     fun requestAclConnect(now: Long, background: Boolean, mac: String? = null): Decision {
         cancelAclSettle()
+        reclaimShortDecayIfLooping(now)
         if (attempt >= MAX_ATTEMPTS) {
             if (!tryReleaseOneAfterCooldown(now)) {
                 if (exhaustedAt == 0L) exhaustedAt = now
@@ -147,6 +167,7 @@ internal class ReconnectBudgetEngine(
         cancelAclSettle()
         // 这次 ACL 首连已计入历史，即使恰好是小时内第 20 次也应允许它完成。
         if (reuse) return Decision.Proceed(attempt, 0L)
+        reclaimShortDecayIfLooping(now)
         if (isRateLimitReached(now)) {
             if (exhaustedAt == 0L) exhaustedAt = now
             return Decision.Stop(
@@ -182,6 +203,7 @@ internal class ReconnectBudgetEngine(
         fastFirstRetry: Boolean = false
     ): Decision {
         cancelAclSettle()
+        reclaimShortDecayIfLooping(now)
         if (attempt >= MAX_ATTEMPTS) {
             if (exhaustedAt == 0L) exhaustedAt = now
             return Decision.Stop(
@@ -210,16 +232,33 @@ internal class ReconnectBudgetEngine(
     }
 
     /**
-     * 连接成功并稳定保持一段时间（如 15s）后，立即清零失败计数与抖动标记，
-     * 但保留 1 小时频控历史（20次/h），确保日常短时听歌反复开合盖不会误耗尽预算或触发 60s 退避。
+     * 稳定连接后的失败计数衰减与清零（保留 1 小时 20 次频控历史）：
+     * - 稳定时长不足 15s：不衰减；
+     * - 稳定满 15s 但不足 5 分钟：attempt 仅减 1（不低于 0），既确保间隔 >=2 分钟的正常短时开合盖不触发 60s 退避，
+     *   又在短时连断抖动循环（60s 内再次断连/重连）时回收该次短衰减，让 attempt 正常累积并触发递增退避；
+     * - 稳定满 5 分钟（FULL_STABLE_RESET_MS）：确认链路长期健康，完全清零 attempt 与抖动状态。
      */
-    fun onStableConnected(now: Long) {
+    fun onStableConnected(now: Long, stableDurationMs: Long) {
         cancelAclSettle()
-        attempt = 0
-        exhaustedAt = 0L
-        lastBudgetResetAt = now
-        lastAclDisconnectAt = 0L
-        flapDetected = false
+        if (stableDurationMs >= FULL_STABLE_RESET_MS) {
+            attempt = 0
+            exhaustedAt = 0L
+            lastBudgetResetAt = now
+            lastAclDisconnectAt = 0L
+            flapDetected = false
+            lastShortDecayAt = 0L
+            return
+        }
+        if (stableDurationMs >= SHORT_STABLE_DECAY_MS) {
+            if (attempt > 0) {
+                attempt--
+                lastShortDecayAt = now
+            }
+            if (attempt < MAX_ATTEMPTS) exhaustedAt = 0L
+            lastBudgetResetAt = now
+            lastAclDisconnectAt = 0L
+            flapDetected = false
+        }
     }
 
     /** 冷却期满时仅放行一次试探（不会无限重置）。 */
@@ -240,6 +279,7 @@ internal class ReconnectBudgetEngine(
         lastBudgetResetAt = now
         lastAclDisconnectAt = 0L
         flapDetected = false
+        lastShortDecayAt = 0L
         return true
     }
 }
