@@ -200,9 +200,11 @@ class ReconnectPolicyTest {
             val dec = engine.requestAclConnect(now, background = true)
             assertTrue(dec is ReconnectBudgetEngine.Decision.Proceed)
             assertEquals("第 $i 次正常开盖不应陷入 60s 退避", 0L, (dec as ReconnectBudgetEngine.Decision.Proceed).delayMs)
-            // 稳定连接 15s 后衰减 1 次计数
+            // 稳定连接 15s 后衰减 1 次计数，随后 20s 正常收盒断开，间隔 2 分钟再开盖也不应误入 60s 退避
             now += 15_000L
             engine.onStableConnected(now, stableDurationMs = 15_000L)
+            now += 5_000L
+            engine.onAclDisconnect(now, wasConnectingOrShortLive = true)
             now += 120_000L
         }
         assertFalse(engine.isBudgetExhausted())

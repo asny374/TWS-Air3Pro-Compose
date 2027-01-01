@@ -678,8 +678,9 @@ class GaiaClient private constructor(context: Context) {
         val s = st
         val now = System.currentTimeMillis()
         if (BackgroundPowerPolicy.shouldPollHardwareOnTick(now, s.usable, s.lastRxAt, intervalMs)) {
-            lastWidgetPollAt = now
-            send(27, 519, ByteArray(0))
+            if (send(27, 519, ByteArray(0))) {
+                lastWidgetPollAt = now
+            }
             if (s.ancConfirmedAt <= 0L || now - s.ancConfirmedAt >= intervalMs) {
                 send(27, 560, ByteArray(0))
             }

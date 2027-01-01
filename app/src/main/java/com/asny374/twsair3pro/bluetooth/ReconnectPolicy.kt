@@ -54,6 +54,9 @@ internal class ReconnectBudgetEngine(
             attempt = (attempt + 1).coerceAtMost(MAX_ATTEMPTS)
             if (attempt >= MAX_ATTEMPTS && exhaustedAt == 0L) exhaustedAt = now
             flapDetected = true
+        } else if (lastAclDisconnectAt <= 0L || now - lastAclDisconnectAt >= SHORT_LOOP_WINDOW_MS) {
+            // 稳定 15s 后正常收盒并间隔 >=60s 再开盖：清除上次短连收盒留下的抖动标记，避免误入 60s 退避
+            flapDetected = false
         }
         lastShortDecayAt = 0L
     }
@@ -97,9 +100,6 @@ internal class ReconnectBudgetEngine(
      */
     fun onAclDisconnect(now: Long, wasConnectingOrShortLive: Boolean): Boolean {
         cancelAclSettle()
-        if (wasConnectingOrShortLive) {
-            reclaimShortDecayIfLooping(now)
-        }
         val rapidFlap = wasConnectingOrShortLive ||
             (lastAclDisconnectAt > 0L && now - lastAclDisconnectAt < FLAP_WINDOW_MS) ||
             (lastAttemptAt > 0L && now - lastAttemptAt < FLAP_WINDOW_MS)
